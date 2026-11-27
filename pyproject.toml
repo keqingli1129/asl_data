@@ -3,8 +3,19 @@ name = "asl-data"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
-requires-python = ">=3.12"
-dependencies = []
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "matplotlib",
+    # 0.10.22+ dropped the legacy mp.solutions API (Holistic) used by SignDetect.py
+    "mediapipe>=0.10.14,<0.10.22",
+    "numpy",
+    # mediapipe already requires opencv-contrib-python; installing opencv-python
+    # as well puts two packages in the same cv2 folder, so use contrib only
+    "opencv-contrib-python",
+    "python-dotenv",
+    "scikit-learn",
+    "tensorflow>=2.16",
+]
 
 [project.scripts]
 asl-data = "asl_data:main"
