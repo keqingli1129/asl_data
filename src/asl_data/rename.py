@@ -11,7 +11,7 @@ They become:
 
 Rules:
 - drop the numeric id prefix and the "seed" marker
-- drop the trailing variant number (" 2", "_1")
+- drop the trailing variant number (" 2", "_1") and any leading number ("1 DOLLAR")
 - spaces become underscores
 - every file of the same word is numbered _1, _2, ... in order of the
   original file name
@@ -32,6 +32,8 @@ from pathlib import Path
 # "<digits>-" or the odd float id "4.7299129501965353e-7-"
 ID_PREFIX = re.compile(r"^\d+(?:\.\d+)?(?:e-\d+)?-(?P<rest>.+)$")
 VARIANT_SUFFIX = re.compile(r"(?<=\S)[ _]\d+$")
+# "1 DOLLAR" -> "DOLLAR", "8 HOUR" -> "HOUR"
+LEADING_NUMBER = re.compile(r"^\d+[ _]+(?=\S)")
 LOG_FIELDS = ("old_name", "new_name")
 
 
@@ -47,6 +49,7 @@ def asl_word(filename: str) -> str | None:
     if word.startswith("seed"):
         word = word[len("seed"):]
     word = VARIANT_SUFFIX.sub("", word.strip())
+    word = LEADING_NUMBER.sub("", word)
     word = re.sub(r"[\s_]+", "_", word).strip("_")
     return word or None
 
