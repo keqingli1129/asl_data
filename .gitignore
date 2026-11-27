@@ -11,6 +11,7 @@ wheels/
 
 # Data
 data/
+MP_Data/
 
 # Local settings
 .env
