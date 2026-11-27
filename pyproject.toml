@@ -14,7 +14,7 @@ dependencies = [
     "opencv-contrib-python",
     "python-dotenv",
     "scikit-learn",
-    "tensorflow>=2.16",
+    "torch>=2.11.0",
 ]
 
 [project.scripts]
@@ -29,3 +29,12 @@ build-backend = "uv_build"
 dev = [
     "pytest>=9.2.0",
 ]
+
+# PyPI only has CPU builds of torch for Windows; take CUDA builds from PyTorch's index
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu128", marker = "sys_platform == 'win32' or sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true

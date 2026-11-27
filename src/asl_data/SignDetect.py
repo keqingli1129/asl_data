@@ -7,11 +7,9 @@ from matplotlib import pyplot as plt
 import time
 import mediapipe as mp
 from sklearn.model_selection import train_test_split
-from tensorflow.keras.utils import to_categorical, pad_sequences
-from tensorflow.keras.models import Sequential
-from tensorflow.keras.layers import LSTM, Dense, Dropout, Input, Masking
-from tensorflow.keras.callbacks import TensorBoard, ReduceLROnPlateau, ModelCheckpoint
-from tensorflow.keras.models import load_model
+import torch
+from torch import nn
+from torch.nn.utils.rnn import pack_padded_sequence, pad_sequence
 from asl_data.utils import MediaPipeUtilities as mpfs
 from dotenv import load_dotenv
 from datetime import datetime
@@ -20,6 +18,8 @@ import random
 
 VIDEO_NAME = re.compile(r'(?P<word>.+)_(?P<n>\d+)\.mp4')
 ACTIONS_FILE = 'actions.txt'
+# Train and predict on the GPU when there is one
+DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
 
 def get_timestamp():
@@ -149,8 +149,71 @@ def load_sequences(data_path, actions):
                 labels.append(label_map[action])
     return sequences, labels
 
-def Train():
+class SignLSTM(nn.Module):
+    """LSTM 64 -> 128 -> 64, then Dense 64 -> 32 -> one output per action.
+
+    Takes a padded batch plus each sequence's real frame count. Packing the
+    batch makes the LSTMs skip the padding, so every video keeps its own length.
+
+    Inputs are standardized with the training data's per-feature mean and std
+    (set by Train, saved with the model). Without this the raw keypoints differ
+    too little between words for the LSTM to learn.
+    """
+    def __init__(self, n_features, n_classes):
+        super().__init__()
+        self.register_buffer('feature_mean', torch.zeros(n_features))
+        self.register_buffer('feature_std', torch.ones(n_features))
+        self.lstm1 = nn.LSTM(n_features, 64, batch_first=True)
+        self.lstm2 = nn.LSTM(64, 128, batch_first=True)
+        self.lstm3 = nn.LSTM(128, 64, batch_first=True)
+        self.head = nn.Sequential(
+            # Dropout for regularization
+            nn.Dropout(0.3),
+            # Larger Dense layers for handling more complex patterns
+            nn.Linear(64, 64), nn.ReLU(),
+            nn.Dropout(0.3),
+            nn.Linear(64, 32), nn.ReLU(),
+            nn.Linear(32, n_classes),  # output classes (softmax is applied by the loss / in predict)
+        )
+
+    def forward(self, x, lengths):
+        x = (x - self.feature_mean) / self.feature_std
+        packed = pack_padded_sequence(x, lengths.cpu(), batch_first=True, enforce_sorted=False)
+        packed, _ = self.lstm1(packed)
+        packed, _ = self.lstm2(packed)
+        _, (h_n, _) = self.lstm3(packed)
+        return self.head(h_n[-1])  # hidden state at each video's last real frame
+
+def make_batch(sequences):
+    """Pad a list of (frames, 1662) arrays into one tensor; also return the real lengths."""
+    lengths = torch.tensor([len(s) for s in sequences])
+    x = pad_sequence([torch.as_tensor(s, dtype=torch.float32) for s in sequences], batch_first=True)
+    return x, lengths
+
+def predict(model, sequences):
+    """Class probabilities, shape (len(sequences), n_actions), for a list of (frames, 1662) arrays."""
+    model.eval()
+    with torch.no_grad():
+        x, lengths = make_batch(sequences)
+        return torch.softmax(model(x.to(DEVICE), lengths), dim=1).cpu().numpy()
+
+def load_trained_model(model_path=None):
+    """Load a model saved by Train (default: newest best_model_*.pt). Returns (model, actions)."""
+    if model_path is None:
+        saved = sorted(Path('.').glob('best_model_*.pt'))
+        if not saved:
+            raise SystemExit('No best_model_*.pt found. Run Train() first.')
+        model_path = saved[-1]
+    checkpoint = torch.load(model_path, map_location=DEVICE)
+    model = SignLSTM(checkpoint['n_features'], len(checkpoint['actions'])).to(DEVICE)
+    model.load_state_dict(checkpoint['model_state'])
+    model.eval()
+    print(f'Loaded {model_path}')
+    return model, np.array(checkpoint['actions'])
+
+def Train(epochs=4000, batch_size=32):
     print('Training----------------')
+    print(f'Device: {DEVICE}')
     load_dotenv()
     # Path for exported data, numpy arrays
     data_path = os.getenv('DATA_PATH')
@@ -163,54 +226,67 @@ def Train():
     lengths = [len(s) for s in sequences]
     print(f'{len(sequences)} sequences, frames per sequence: min {min(lengths)}, max {max(lengths)}, mean {np.mean(lengths):.0f}')
 
-    # Videos have different frame counts. Pad the shorter ones with zero frames
-    # up to the longest; the Masking layer makes the LSTMs ignore that padding.
-    X = pad_sequences(sequences, padding='post', dtype='float32', value=0.0)
-    y = to_categorical(labels, num_classes=len(actions)).astype(int)
-    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.05, stratify=labels)
+    # Videos have different frame counts; each batch is padded to its longest
+    # video and the model skips the padding (see SignLSTM.forward)
+    X_train, X_test, y_train, y_test = train_test_split(sequences, labels, test_size=0.05, stratify=labels)
+    n_features = X_train[0].shape[1]
 
-    log_dir = os.path.join('Logs')
-    tb_callback = TensorBoard(log_dir=log_dir)
-    checkpoint_callback = ModelCheckpoint(filepath=f'best_model_{get_timestamp()}.h5', save_best_only=True, monitor='categorical_accuracy', mode='max', verbose=1)
+    model = SignLSTM(n_features, len(actions)).to(DEVICE)
+    # Standardize inputs using the training frames only (test videos stay unseen)
+    train_frames = np.concatenate(X_train)
+    model.feature_mean.copy_(torch.from_numpy(train_frames.mean(axis=0)))
+    model.feature_std.copy_(torch.from_numpy(train_frames.std(axis=0) + 1e-6))
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+    loss_fn = nn.CrossEntropyLoss()
+    # Lower the learning rate when accuracy stops improving
+    reduce_lr = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.2, patience=5, min_lr=0.0001)
     stop_at_accuracy = StopAtAccuracy(target_accuracy=0.95)
-    reduce_lr = ReduceLROnPlateau(monitor='categorical_accuracy', factor=0.2, patience=5, min_lr=0.0001)
+    model_path = f'best_model_{get_timestamp()}.pt'
+    best_accuracy = -1.0
+    y_train_t = torch.tensor(y_train)
 
-    model = Sequential()
-    # None = any number of frames, so each video keeps its own length
-    model.add(Input(shape=(None, X.shape[2])))
-    model.add(Masking(mask_value=0.0))
-    model.add(LSTM(64, return_sequences=True, activation='relu'))
-    model.add(LSTM(128, return_sequences=True, activation='relu'))
-    model.add(LSTM(64, return_sequences=False, activation='relu'))
+    for epoch in range(1, epochs + 1):
+        model.train()
+        order = torch.randperm(len(X_train)).tolist()
+        total_loss, correct = 0.0, 0
+        for start in range(0, len(order), batch_size):
+            idx = order[start:start + batch_size]
+            x, batch_lengths = make_batch([X_train[i] for i in idx])
+            y = y_train_t[idx].to(DEVICE)
+            logits = model(x.to(DEVICE), batch_lengths)
+            loss = loss_fn(logits, y)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            total_loss += loss.item() * len(idx)
+            correct += (logits.argmax(dim=1) == y).sum().item()
+        accuracy = correct / len(X_train)
+        reduce_lr.step(accuracy)
+        print(f'Epoch {epoch}: loss {total_loss / len(X_train):.4f}  categorical_accuracy {accuracy:.4f}  lr {optimizer.param_groups[0]["lr"]:g}')
 
-    # Dropout for regularization
-    model.add(Dropout(0.3))
+        # Save the model whenever accuracy improves
+        if accuracy > best_accuracy:
+            best_accuracy = accuracy
+            torch.save({'model_state': model.state_dict(), 'actions': [str(a) for a in actions], 'n_features': n_features}, model_path)
+            print(f'  categorical_accuracy improved to {accuracy:.4f}, saved {model_path}')
+        if stop_at_accuracy.should_stop(accuracy):
+            break
 
-    # Larger Dense layers for handling more complex patterns
-    model.add(Dense(64, activation='relu'))
-    model.add(Dropout(0.3))
-    model.add(Dense(32, activation='relu'))
-    model.add(Dense(actions.shape[0], activation='softmax'))  # output classes
-
-    model.compile(optimizer='Adam', loss='categorical_crossentropy', metrics=['categorical_accuracy'])
-
-    model.fit(X_train, y_train, epochs=4000, callbacks=[tb_callback, checkpoint_callback, stop_at_accuracy, reduce_lr])
     print('Done---------------------------')
     print('Test---------------------------')
-    yhat = model.predict(X_test)
-    ytrue = np.argmax(y_test, axis=1).tolist()
-    yhat = np.argmax(yhat, axis=1).tolist()
-    print('Predict:', yhat)
-    print('True:', ytrue)
+    yhat = predict(model, X_test).argmax(axis=1).tolist()
+    ytrue = list(y_test)
+    print('Predict:', yhat, [actions[i] for i in yhat])
+    print('True:   ', ytrue, [actions[i] for i in ytrue])
+    print(f'Test accuracy: {np.mean(np.array(yhat) == np.array(ytrue)):.2f}')
     
 def Real_Time():
     print('ReaL time detecting---------------------------')
     # 1. New detection variables
     sequence = []
     threshold = 0.8
-    load_dotenv()
-    actions = load_actions(os.getenv('DATA_PATH'))  # same list the model was trained with
-    model = load_model('best_model_20241118_102155.h5')
+    # Newest best_model_*.pt, with the actions list it was trained on
+    model, actions = load_trained_model()
     cap = cv2.VideoCapture(0)
     cv2.namedWindow("Camera Feed", cv2.WINDOW_NORMAL)
     # Resize the window to the desired dimensions (width, height)
@@ -246,7 +322,7 @@ def Real_Time():
                     sequence = sequence[-30:]
                     
                     if len(sequence) == 30:
-                        res = model.predict(np.expand_dims(sequence, axis=0))[0]
+                        res = predict(model, [np.array(sequence)])[0]
                         print(res)
                         print(np.argmax(res))
                         if res[np.argmax(res)] > threshold: 
