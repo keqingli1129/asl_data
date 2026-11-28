@@ -5,6 +5,8 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "accelerate>=1.16.0",
+    "huggingface-hub>=2.5.0",
     "matplotlib",
     # 0.10.22+ dropped the legacy mp.solutions API (Holistic) used by SignDetect.py
     "mediapipe>=0.10.14,<0.10.22",
@@ -16,11 +18,15 @@ dependencies = [
     "scikit-learn",
     "tensorboard>=2.20.0",
     "torch>=2.11.0",
+    "torchvision>=0.26.0",
+    "transformers>=5.24.1",
 ]
 
 [project.scripts]
 asl-data = "asl_data:main"
 asl-rename = "asl_data.rename:main"
+asl-download-model = "asl_data.download_model:main"
+asl-run-model = "asl_data.run_model:main"
 
 [build-system]
 requires = ["uv_build>=0.8.15,<0.9.0"]
@@ -34,6 +40,7 @@ dev = [
 # PyPI only has CPU builds of torch for Windows; take CUDA builds from PyTorch's index
 [tool.uv.sources]
 torch = [{ index = "pytorch-cu128", marker = "sys_platform == 'win32' or sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cu128", marker = "sys_platform == 'win32' or sys_platform == 'linux'" }]
 
 [[tool.uv.index]]
 name = "pytorch-cu128"

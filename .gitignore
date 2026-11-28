@@ -19,3 +19,6 @@ Logs/
 
 # Local settings
 .env
+
+# Downloaded models
+models/
