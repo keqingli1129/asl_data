@@ -13,5 +13,9 @@ wheels/
 data/
 MP_Data/
 
+# Training output
+Logs/
+*.pt
+
 # Local settings
 .env

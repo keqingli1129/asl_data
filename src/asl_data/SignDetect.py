@@ -10,6 +10,7 @@ from sklearn.model_selection import train_test_split
 import torch
 from torch import nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_sequence
+from torch.utils.tensorboard import SummaryWriter
 from asl_data.utils import MediaPipeUtilities as mpfs
 from dotenv import load_dotenv
 from datetime import datetime
@@ -242,6 +243,10 @@ def Train(epochs=4000, batch_size=32):
     reduce_lr = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.2, patience=5, min_lr=0.0001)
     stop_at_accuracy = StopAtAccuracy(target_accuracy=0.95)
     model_path = f'best_model_{get_timestamp()}.pt'
+    # TensorBoard log, one folder per run. View with: uv run tensorboard --logdir Logs
+    log_dir = os.path.join('Logs', get_timestamp())
+    writer = SummaryWriter(log_dir)
+    print(f'TensorBoard log: {os.path.abspath(log_dir)}')
     best_accuracy = -1.0
     y_train_t = torch.tensor(y_train)
 
@@ -263,6 +268,9 @@ def Train(epochs=4000, batch_size=32):
         accuracy = correct / len(X_train)
         reduce_lr.step(accuracy)
         print(f'Epoch {epoch}: loss {total_loss / len(X_train):.4f}  categorical_accuracy {accuracy:.4f}  lr {optimizer.param_groups[0]["lr"]:g}')
+        writer.add_scalar('loss', total_loss / len(X_train), epoch)
+        writer.add_scalar('categorical_accuracy', accuracy, epoch)
+        writer.add_scalar('lr', optimizer.param_groups[0]['lr'], epoch)
 
         # Save the model whenever accuracy improves
         if accuracy > best_accuracy:
@@ -271,6 +279,7 @@ def Train(epochs=4000, batch_size=32):
             print(f'  categorical_accuracy improved to {accuracy:.4f}, saved {model_path}')
         if stop_at_accuracy.should_stop(accuracy):
             break
+    writer.close()
 
     print('Done---------------------------')
     print('Test---------------------------')
