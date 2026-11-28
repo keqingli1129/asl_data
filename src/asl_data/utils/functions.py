@@ -1,13 +1,11 @@
-import cv2 as cv
 import argparse
-import numpy as np
-import csv
 import copy
-import json
+import csv
 import itertools
-from collections import Counter
-from collections import deque
-import mediapipe as mp
+
+import cv2 as cv
+import numpy as np
+
 
 def get_args():
     parser = argparse.ArgumentParser()

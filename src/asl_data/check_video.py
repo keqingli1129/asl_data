@@ -89,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
     brightness = [float(frames[i].mean()) for i in indices]
     print(f"Sampled:    frames {indices}")
     print(f"Brightness: {[round(b, 1) for b in brightness]}  (0 = black, 255 = white)")
-    # SignDetect's model takes 30-frame sequences
+    # sign_detect's model takes 30-frame sequences
     print(f"30-frame windows: {'yes' if n >= 30 else 'NO'} ({n} frames)")
 
     cv2.imwrite(str(args.out), make_preview(frames, indices))

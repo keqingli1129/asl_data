@@ -1,21 +1,20 @@
-import cv2
-import numpy as np
 import os
 import re
-from pathlib import Path
-from matplotlib import pyplot as plt
 import time
-import mediapipe as mp
-from sklearn.model_selection import train_test_split
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import numpy as np
 import torch
+from dotenv import load_dotenv
+from sklearn.model_selection import train_test_split
 from torch import nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_sequence
 from torch.utils.tensorboard import SummaryWriter
-from asl_data.utils import MediaPipeUtilities as mpfs
-from dotenv import load_dotenv
-from datetime import datetime
-from asl_data.utils.StopAtAccuracy import StopAtAccuracy
-import random
+
+from asl_data.utils import mediapipe_utils as mpfs
+from asl_data.utils.stop_at_accuracy import StopAtAccuracy
 
 VIDEO_NAME = re.compile(r'(?P<word>.+)_(?P<n>\d+)\.mp4')
 ACTIONS_FILE = 'actions.txt'

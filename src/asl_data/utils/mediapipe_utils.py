@@ -1,6 +1,6 @@
+import cv2
 import mediapipe as mp
 import numpy as np
-import cv2
 
 mp_holistic = mp.solutions.holistic # Holistic model
 mp_drawing = mp.solutions.drawing_utils # Drawing utilities

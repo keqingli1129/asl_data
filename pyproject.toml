@@ -8,7 +8,7 @@ dependencies = [
     "accelerate>=1.16.0",
     "huggingface-hub>=2.5.0",
     "matplotlib",
-    # 0.10.22+ dropped the legacy mp.solutions API (Holistic) used by SignDetect.py
+    # 0.10.22+ dropped the legacy mp.solutions API (Holistic) used by sign_detect.py
     "mediapipe>=0.10.14,<0.10.22",
     "numpy",
     # mediapipe already requires opencv-contrib-python; installing opencv-python
