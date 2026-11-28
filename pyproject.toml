@@ -27,6 +27,7 @@ asl-data = "asl_data:main"
 asl-rename = "asl_data.rename:main"
 asl-download-model = "asl_data.download_model:main"
 asl-run-model = "asl_data.run_model:main"
+asl-collect = "asl_data.collect_parallel:main"
 
 [build-system]
 requires = ["uv_build>=0.8.15,<0.9.0"]

@@ -1,6 +1,4 @@
 import os
-import re
-import time
 from datetime import datetime
 from pathlib import Path
 
@@ -15,40 +13,14 @@ from torch.utils.tensorboard import SummaryWriter
 
 from asl_data.utils import mediapipe_utils as mpfs
 from asl_data.utils.stop_at_accuracy import StopAtAccuracy
+from asl_data.utils.videos import ACTIONS_FILE, list_videos, replace_with_retry
 
-VIDEO_NAME = re.compile(r'(?P<word>.+)_(?P<n>\d+)\.mp4')
-ACTIONS_FILE = 'actions.txt'
 # Train and predict on the GPU when there is one
 DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
 
 def get_timestamp():
     return datetime.now().strftime('%Y%m%d_%H%M%S')
-
-def list_videos(video_path):
-    """Return [(WORD, n, path), ...] for every video_path/WORD_n.mp4, sorted by word then n."""
-    videos = []
-    for p in Path(video_path).glob('*.mp4'):
-        m = VIDEO_NAME.fullmatch(p.name)  # NO_BIG_DEAL_1.mp4 -> word NO_BIG_DEAL, not NO
-        if m:
-            videos.append((m.group('word'), int(m.group('n')), p))
-    return sorted(videos)
-
-def replace_with_retry(src, dst, attempts=10):
-    """os.replace, retrying while Windows briefly locks a new file.
-
-    Antivirus, the search indexer or the editor's file watcher can hold a
-    just-written file open for a moment, which makes the rename fail with
-    "Access is denied".
-    """
-    for attempt in range(1, attempts + 1):
-        try:
-            os.replace(src, dst)
-            return
-        except PermissionError:
-            if attempt == attempts:
-                raise
-            time.sleep(0.5 * attempt)
 
 def load_actions(data_path):
     """The action list written by CollectData. Its order sets the model's class indices."""
