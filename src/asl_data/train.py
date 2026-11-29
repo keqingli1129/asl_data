@@ -31,6 +31,9 @@ Settings (.env):
                  LSTM during training, 0 to turn off (default 0.2). The next
                  layer cannot rely on any single value, so it learns
                  several ways to recognize each sign.
+    LSTM_SIZES   units in each of the three LSTM layers, comma separated
+                 (default 256,256,256). Wider layers can learn more detail
+                 but take more GPU time per epoch. Saved with the model.
 
 Test accuracy is measured every epoch. The saved model is the epoch with the
 best test accuracy, and the learning rate drops when test accuracy stalls.
@@ -61,6 +64,7 @@ from torch.utils.tensorboard import SummaryWriter
 from asl_data.augment import augment as augment_record
 from asl_data.sign_detect import (
     DEVICE,
+    LSTM_SIZES,
     SignLSTM,
     get_timestamp,
     load_actions,
@@ -332,6 +336,20 @@ def make_optimizer(model, learning_rate, weight_decay):
     return torch.optim.AdamW(groups, lr=learning_rate, fused=DEVICE.type == 'cuda')
 
 
+def sizes_from_env(name, default, count=3):
+    """Read count comma-separated whole numbers >= 1 from the environment (.env), or return default."""
+    value = os.getenv(name)
+    if value is None:
+        return tuple(default)
+    try:
+        sizes = tuple(int(part) for part in value.split(','))
+    except ValueError:
+        raise SystemExit(f'{name} must be {count} whole numbers separated by commas, got {value!r}') from None
+    if len(sizes) != count or min(sizes) < 1:
+        raise SystemExit(f'{name} must be {count} whole numbers of at least 1, separated by commas, got {value!r}')
+    return sizes
+
+
 def train(epochs=None, workers=None):
     """Train a model. epochs=None reads EPOCHS from .env (default 4000)."""
     print('Training----------------')
@@ -354,6 +372,7 @@ def train(epochs=None, workers=None):
     label_smoothing = fraction_from_env('LABEL_SMOOTHING', DEFAULT_LABEL_SMOOTHING)
     weight_decay = fraction_from_env('WEIGHT_DECAY', DEFAULT_WEIGHT_DECAY)
     lstm_dropout = fraction_from_env('LSTM_DROPOUT', DEFAULT_LSTM_DROPOUT)
+    lstm_sizes = sizes_from_env('LSTM_SIZES', LSTM_SIZES)
     print(f'Data path:  {os.path.abspath(data_path)}')
     print(f'Batch size: {batch_size}, learning rate: {learning_rate:g}, max epochs: {epochs}, '
           f'early stop after {patience} epochs without improvement, '
@@ -374,7 +393,7 @@ def train(epochs=None, workers=None):
     if feature_index is not None and n_features != N_KEYPOINT_VALUES:
         raise SystemExit(f'FEATURES={features} needs {N_KEYPOINT_VALUES}-value frames from '
                          f'extract_keypoints, but the records have {n_features}. Use FEATURES=all.')
-    model = SignLSTM(n_features, len(actions), feature_index=feature_index,
+    model = SignLSTM(n_features, len(actions), lstm_sizes=lstm_sizes, feature_index=feature_index,
                      lstm_dropout=lstm_dropout).to(DEVICE)
     n_inputs = n_features if feature_index is None else len(feature_index)
     print(f'Features: {features} ({n_inputs} of {n_features} values per frame)')

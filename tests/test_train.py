@@ -14,6 +14,7 @@ from asl_data.train import (
     fraction_from_env,
     make_optimizer,
     record_lengths,
+    sizes_from_env,
     train_epoch,
 )
 
@@ -194,3 +195,20 @@ def test_lstm_dropout_adds_no_weights():
     dropped.load_state_dict(plain.state_dict())
     with torch.no_grad():
         assert torch.equal(lstm_outputs(plain, 1)[0], lstm_outputs(dropped.eval(), 1)[0])
+
+
+@pytest.mark.parametrize(('value', 'expected'), [
+    (None, (256, 256, 256)), ('512,512,512', (512, 512, 512)), (' 384, 512 ,384 ', (384, 512, 384))])
+def test_sizes_from_env(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv('LSTM_SIZES', raising=False)
+    else:
+        monkeypatch.setenv('LSTM_SIZES', value)
+    assert sizes_from_env('LSTM_SIZES', (256, 256, 256)) == expected
+
+
+@pytest.mark.parametrize('value', ['512,512', '512,512,512,512', '512,0,512', '512,abc,512', ''])
+def test_sizes_from_env_needs_three_positive_whole_numbers(monkeypatch, value):
+    monkeypatch.setenv('LSTM_SIZES', value)
+    with pytest.raises(SystemExit, match='LSTM_SIZES'):
+        sizes_from_env('LSTM_SIZES', (256, 256, 256))
