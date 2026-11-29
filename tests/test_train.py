@@ -11,6 +11,7 @@ from asl_data.train import (
     LengthBucketSampler,
     collate,
     evaluate,
+    fraction_from_env,
     record_lengths,
     train_epoch,
 )
@@ -130,3 +131,19 @@ def test_early_stopping_counter_resets_on_improvement():
     for epoch, acc in enumerate([0.5, 0.4, 0.6, 0.5], start=1):
         stopper.update(acc, epoch)
     assert not stopper.should_stop  # only one bad epoch since the 0.6 at epoch 3
+
+
+@pytest.mark.parametrize(('value', 'expected'), [(None, 0.1), ('0', 0.0), ('0.25', 0.25)])
+def test_fraction_from_env(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv('LABEL_SMOOTHING', raising=False)
+    else:
+        monkeypatch.setenv('LABEL_SMOOTHING', value)
+    assert fraction_from_env('LABEL_SMOOTHING', 0.1) == expected
+
+
+@pytest.mark.parametrize('value', ['1', '-0.1', 'abc'])
+def test_fraction_from_env_rejects_bad_values(monkeypatch, value):
+    monkeypatch.setenv('LABEL_SMOOTHING', value)
+    with pytest.raises(SystemExit, match='LABEL_SMOOTHING'):
+        fraction_from_env('LABEL_SMOOTHING', 0.1)

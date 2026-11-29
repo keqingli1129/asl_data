@@ -21,6 +21,9 @@ Settings (.env):
     AUGMENT      0 turns off random changes to training records (default on:
                  small rotation, scale, shift and speed change per video,
                  see asl_data.augment)
+    LABEL_SMOOTHING  share of the training target spread over the other
+                 words, 0 to turn off (default 0.1). Stops the model from
+                 pushing its answers to 100% sure, which it overfits by.
 
 Test accuracy is measured every epoch. The saved model is the epoch with the
 best test accuracy, and the learning rate drops when test accuracy stalls.
@@ -67,6 +70,7 @@ DEFAULT_EPOCHS = 4000
 DEFAULT_LEARNING_RATE = 0.001
 DEFAULT_EARLY_STOP_PATIENCE = 15
 DEFAULT_FEATURES = 'hands_pose_face'
+DEFAULT_LABEL_SMOOTHING = 0.1
 # Videos used to estimate the per-feature mean/std. A few thousand videos
 # (hundreds of thousands of frames) give the same values as the full set.
 NORM_SAMPLE_VIDEOS = 5000
@@ -293,6 +297,18 @@ def positive_float_from_env(name, default):
     return number
 
 
+def fraction_from_env(name, default):
+    """Read a number from 0 up to (not including) 1 from the environment (.env), or return default."""
+    value = os.getenv(name, str(default))
+    try:
+        number = float(value)
+    except ValueError:
+        raise SystemExit(f'{name} must be a number, got {value!r}') from None
+    if not 0 <= number < 1:
+        raise SystemExit(f'{name} must be at least 0 and less than 1, got {number}')
+    return number
+
+
 def train(epochs=None, workers=None):
     """Train a model. epochs=None reads EPOCHS from .env (default 4000)."""
     print('Training----------------')
@@ -312,11 +328,12 @@ def train(epochs=None, workers=None):
     workers = min(8, os.cpu_count() or 1) if workers is None else workers
     use_amp = DEVICE.type == 'cuda' and os.getenv('MIXED_PRECISION', '1') != '0'
     use_augment = os.getenv('AUGMENT', '1') != '0'
+    label_smoothing = fraction_from_env('LABEL_SMOOTHING', DEFAULT_LABEL_SMOOTHING)
     print(f'Data path:  {os.path.abspath(data_path)}')
     print(f'Batch size: {batch_size}, learning rate: {learning_rate:g}, max epochs: {epochs}, '
           f'early stop after {patience} epochs without improvement, '
           f'data loader workers: {workers}, mixed precision: {"on" if use_amp else "off"}, '
-          f'augmentation: {"on" if use_augment else "off"}')
+          f'augmentation: {"on" if use_augment else "off"}, label smoothing: {label_smoothing:g}')
 
     actions = load_actions(data_path)
     print(f'Actions: {len(actions)}')
@@ -361,7 +378,8 @@ def train(epochs=None, workers=None):
     # scaler does not have to wait for the GPU to check for overflow each step
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, fused=DEVICE.type == 'cuda')
     scaler = torch.amp.GradScaler(DEVICE.type, enabled=use_amp)
-    loss_fn = nn.CrossEntropyLoss()
+    # Training loss only: test_loss stays plain cross-entropy, comparable across runs
+    loss_fn = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
     # Lower the learning rate when test accuracy stops improving
     reduce_lr = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.2, patience=5, min_lr=0.0001)
     # Stop when test accuracy has not improved for this many epochs
