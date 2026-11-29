@@ -6,13 +6,10 @@ import cv2
 import numpy as np
 import torch
 from dotenv import load_dotenv
-from sklearn.model_selection import train_test_split
 from torch import nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_sequence
-from torch.utils.tensorboard import SummaryWriter
 
 from asl_data.utils import mediapipe_utils as mpfs
-from asl_data.utils.stop_at_accuracy import StopAtAccuracy
 from asl_data.utils.videos import ACTIONS_FILE, list_videos, replace_with_retry
 
 # Train and predict on the GPU when there is one
@@ -35,7 +32,7 @@ def CollectData(max_videos=100, show=False):
 
     Every WORD_n.mp4 is one record: DATA_PATH/WORD/n.npy, an array of shape
     (frames, 1662) holding all of that video's frames. The words of those
-    videos become the action list, saved to DATA_PATH/actions.txt for Train
+    videos become the action list, saved to DATA_PATH/actions.txt for train.py
     and Real_Time. Videos already saved are skipped. show=True displays each
     frame (press q to stop).
     """
@@ -106,21 +103,6 @@ def CollectData(max_videos=100, show=False):
     if show:
         cv2.destroyAllWindows()
 
-def load_sequences(data_path, actions):
-    """Load every DATA_PATH/WORD/n.npy record. Each keeps its own number of frames."""
-    label_map = {label:num for num, label in enumerate(actions)}
-    sequences, labels = [], []
-    for action in actions:
-        action_dir = os.path.join(data_path, action)
-        if not os.path.isdir(action_dir):
-            print(f'  warning: no collected data for {action}')
-            continue
-        for p in sorted(Path(action_dir).glob('*.npy'), key=lambda p: int(p.stem) if p.stem.isdigit() else -1):
-            if p.stem.isdigit():  # skip leftover *.tmp.npy files
-                sequences.append(np.load(p))
-                labels.append(label_map[action])
-    return sequences, labels
-
 class SignLSTM(nn.Module):
     """LSTM 64 -> 128 -> 64, then Dense 64 -> 32 -> one output per action.
 
@@ -128,7 +110,7 @@ class SignLSTM(nn.Module):
     batch makes the LSTMs skip the padding, so every video keeps its own length.
 
     Inputs are standardized with the training data's per-feature mean and std
-    (set by Train, saved with the model). Without this the raw keypoints differ
+    (set by train.py, saved with the model). Without this the raw keypoints differ
     too little between words for the LSTM to learn.
     """
     def __init__(self, n_features, n_classes):
@@ -170,11 +152,11 @@ def predict(model, sequences):
         return torch.softmax(model(x.to(DEVICE), lengths), dim=1).cpu().numpy()
 
 def load_trained_model(model_path=None):
-    """Load a model saved by Train (default: newest best_model_*.pt). Returns (model, actions)."""
+    """Load a model saved by train.py (default: newest best_model_*.pt). Returns (model, actions)."""
     if model_path is None:
         saved = sorted(Path('.').glob('best_model_*.pt'))
         if not saved:
-            raise SystemExit('No best_model_*.pt found. Run Train() first.')
+            raise SystemExit('No best_model_*.pt found. Run asl-train first.')
         model_path = saved[-1]
     checkpoint = torch.load(model_path, map_location=DEVICE)
     model = SignLSTM(checkpoint['n_features'], len(checkpoint['actions'])).to(DEVICE)
@@ -183,83 +165,6 @@ def load_trained_model(model_path=None):
     print(f'Loaded {model_path}')
     return model, np.array(checkpoint['actions'])
 
-def Train(epochs=4000, batch_size=32):
-    print('Training----------------')
-    print(f'Device: {DEVICE}')
-    load_dotenv()
-    # Path for exported data, numpy arrays
-    data_path = os.getenv('DATA_PATH')
-    print(f'Data path:  {os.path.abspath(data_path)}')
-    actions = load_actions(data_path)
-    print(f'Actions ({len(actions)}): {list(actions)}')
-    sequences, labels = load_sequences(data_path, actions)
-    if not sequences:
-        raise SystemExit(f'No sequences found in {data_path}. Run CollectData() first.')
-    lengths = [len(s) for s in sequences]
-    print(f'{len(sequences)} sequences, frames per sequence: min {min(lengths)}, max {max(lengths)}, mean {np.mean(lengths):.0f}')
-
-    # Videos have different frame counts; each batch is padded to its longest
-    # video and the model skips the padding (see SignLSTM.forward)
-    X_train, X_test, y_train, y_test = train_test_split(sequences, labels, test_size=0.05, stratify=labels)
-    n_features = X_train[0].shape[1]
-
-    model = SignLSTM(n_features, len(actions)).to(DEVICE)
-    # Standardize inputs using the training frames only (test videos stay unseen)
-    train_frames = np.concatenate(X_train)
-    model.feature_mean.copy_(torch.from_numpy(train_frames.mean(axis=0)))
-    model.feature_std.copy_(torch.from_numpy(train_frames.std(axis=0) + 1e-6))
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
-    loss_fn = nn.CrossEntropyLoss()
-    # Lower the learning rate when accuracy stops improving
-    reduce_lr = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.2, patience=5, min_lr=0.0001)
-    stop_at_accuracy = StopAtAccuracy(target_accuracy=0.95)
-    model_path = f'best_model_{get_timestamp()}.pt'
-    # TensorBoard log, one folder per run. View with: uv run tensorboard --logdir Logs
-    log_dir = os.path.join('Logs', get_timestamp())
-    writer = SummaryWriter(log_dir)
-    print(f'TensorBoard log: {os.path.abspath(log_dir)}')
-    best_accuracy = -1.0
-    y_train_t = torch.tensor(y_train)
-
-    for epoch in range(1, epochs + 1):
-        model.train()
-        order = torch.randperm(len(X_train)).tolist()
-        total_loss, correct = 0.0, 0
-        for start in range(0, len(order), batch_size):
-            idx = order[start:start + batch_size]
-            x, batch_lengths = make_batch([X_train[i] for i in idx])
-            y = y_train_t[idx].to(DEVICE)
-            logits = model(x.to(DEVICE), batch_lengths)
-            loss = loss_fn(logits, y)
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-            total_loss += loss.item() * len(idx)
-            correct += (logits.argmax(dim=1) == y).sum().item()
-        accuracy = correct / len(X_train)
-        reduce_lr.step(accuracy)
-        print(f'Epoch {epoch}: loss {total_loss / len(X_train):.4f}  categorical_accuracy {accuracy:.4f}  lr {optimizer.param_groups[0]["lr"]:g}')
-        writer.add_scalar('loss', total_loss / len(X_train), epoch)
-        writer.add_scalar('categorical_accuracy', accuracy, epoch)
-        writer.add_scalar('lr', optimizer.param_groups[0]['lr'], epoch)
-
-        # Save the model whenever accuracy improves
-        if accuracy > best_accuracy:
-            best_accuracy = accuracy
-            torch.save({'model_state': model.state_dict(), 'actions': [str(a) for a in actions], 'n_features': n_features}, model_path)
-            print(f'  categorical_accuracy improved to {accuracy:.4f}, saved {model_path}')
-        if stop_at_accuracy.should_stop(accuracy):
-            break
-    writer.close()
-
-    print('Done---------------------------')
-    print('Test---------------------------')
-    yhat = predict(model, X_test).argmax(axis=1).tolist()
-    ytrue = list(y_test)
-    print('Predict:', yhat, [actions[i] for i in yhat])
-    print('True:   ', ytrue, [actions[i] for i in ytrue])
-    print(f'Test accuracy: {np.mean(np.array(yhat) == np.array(ytrue)):.2f}')
-    
 def Real_Time():
     print('ReaL time detecting---------------------------')
     # 1. New detection variables
@@ -320,7 +225,7 @@ def main():
     # pass
     # Real_Time()
     # CollectData()   
-    Train() 
+    print('Training is in train.py: uv run asl-train')
 
 if __name__ == "__main__":
     main()
