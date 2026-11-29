@@ -163,6 +163,8 @@ def train(epochs=None, workers=None):
 
     n_features = np.load(X_train[0], mmap_mode='r').shape[1]
     model = SignLSTM(n_features, len(actions)).to(DEVICE)
+    print(f'Model: LSTM {list(model.lstm_sizes)}, Dense {list(model.dense_sizes)}, '
+          f'{sum(p.numel() for p in model.parameters()):,} parameters')
     # Standardize inputs using training records only (test videos stay unseen)
     mean, std = feature_stats(X_train)
     model.feature_mean.copy_(torch.from_numpy(mean))
@@ -214,7 +216,8 @@ def train(epochs=None, workers=None):
         if accuracy > best_accuracy:
             best_accuracy = accuracy
             torch.save({'model_state': model.state_dict(), 'actions': [str(a) for a in actions],
-                        'n_features': n_features}, model_path)
+                        'n_features': n_features, 'lstm_sizes': list(model.lstm_sizes),
+                        'dense_sizes': list(model.dense_sizes)}, model_path)
             print(f'  categorical_accuracy improved to {accuracy:.4f}, saved {model_path}')
         if stop_at_accuracy.should_stop(accuracy):
             break

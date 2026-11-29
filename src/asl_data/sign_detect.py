@@ -103,8 +103,16 @@ def CollectData(max_videos=100, show=False):
     if show:
         cv2.destroyAllWindows()
 
+# Layer sizes. The default is wide enough for thousands of words; the legacy
+# sizes are those of models saved before the sizes were stored in checkpoints.
+LSTM_SIZES = (256, 256, 256)
+DENSE_SIZES = (256,)
+LEGACY_LSTM_SIZES = (64, 128, 64)
+LEGACY_DENSE_SIZES = (64, 32)
+
 class SignLSTM(nn.Module):
-    """LSTM 64 -> 128 -> 64, then Dense 64 -> 32 -> one output per action.
+    """Three stacked LSTMs (default 256 -> 256 -> 256), then hidden Dense layers
+    (default one of 256) -> one output per action.
 
     Takes a padded batch plus each sequence's real frame count. Packing the
     batch makes the LSTMs skip the padding, so every video keeps its own length.
@@ -113,22 +121,25 @@ class SignLSTM(nn.Module):
     (set by train.py, saved with the model). Without this the raw keypoints differ
     too little between words for the LSTM to learn.
     """
-    def __init__(self, n_features, n_classes):
+    def __init__(self, n_features, n_classes, lstm_sizes=LSTM_SIZES, dense_sizes=DENSE_SIZES):
         super().__init__()
+        self.lstm_sizes = tuple(lstm_sizes)
+        self.dense_sizes = tuple(dense_sizes)
         self.register_buffer('feature_mean', torch.zeros(n_features))
         self.register_buffer('feature_std', torch.ones(n_features))
-        self.lstm1 = nn.LSTM(n_features, 64, batch_first=True)
-        self.lstm2 = nn.LSTM(64, 128, batch_first=True)
-        self.lstm3 = nn.LSTM(128, 64, batch_first=True)
-        self.head = nn.Sequential(
-            # Dropout for regularization
-            nn.Dropout(0.3),
-            # Larger Dense layers for handling more complex patterns
-            nn.Linear(64, 64), nn.ReLU(),
-            nn.Dropout(0.3),
-            nn.Linear(64, 32), nn.ReLU(),
-            nn.Linear(32, n_classes),  # output classes (softmax is applied by the loss / in predict)
-        )
+        l1, l2, l3 = self.lstm_sizes
+        self.lstm1 = nn.LSTM(n_features, l1, batch_first=True)
+        self.lstm2 = nn.LSTM(l1, l2, batch_first=True)
+        self.lstm3 = nn.LSTM(l2, l3, batch_first=True)
+        # Each hidden Dense layer: Dropout (regularization) -> Linear -> ReLU.
+        # This keeps the layer order (and saved weight names) of legacy models.
+        layers, width = [], l3
+        for size in self.dense_sizes:
+            layers += [nn.Dropout(0.3), nn.Linear(width, size), nn.ReLU()]
+            width = size
+        # Output classes (softmax is applied by the loss / in predict)
+        layers.append(nn.Linear(width, n_classes))
+        self.head = nn.Sequential(*layers)
 
     def forward(self, x, lengths):
         x = (x - self.feature_mean) / self.feature_std
@@ -159,7 +170,9 @@ def load_trained_model(model_path=None):
             raise SystemExit('No best_model_*.pt found. Run asl-train first.')
         model_path = saved[-1]
     checkpoint = torch.load(model_path, map_location=DEVICE)
-    model = SignLSTM(checkpoint['n_features'], len(checkpoint['actions'])).to(DEVICE)
+    model = SignLSTM(checkpoint['n_features'], len(checkpoint['actions']),
+                     lstm_sizes=checkpoint.get('lstm_sizes', LEGACY_LSTM_SIZES),
+                     dense_sizes=checkpoint.get('dense_sizes', LEGACY_DENSE_SIZES)).to(DEVICE)
     model.load_state_dict(checkpoint['model_state'])
     model.eval()
     print(f'Loaded {model_path}')
