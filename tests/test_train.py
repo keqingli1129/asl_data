@@ -1,0 +1,86 @@
+import random
+
+import numpy as np
+import torch
+from torch import nn
+
+from asl_data.sign_detect import DEVICE, SignLSTM
+from asl_data.train import LengthBucketSampler, collate, evaluate, record_lengths, train_epoch
+
+
+def random_lengths(n, seed=0):
+    rng = random.Random(seed)
+    return [rng.randint(19, 457) for _ in range(n)]
+
+
+def test_every_record_appears_exactly_once_per_epoch():
+    lengths = random_lengths(1000)
+    sampler = LengthBucketSampler(lengths, batch_size=64, pool_batches=4)
+    for _ in range(3):
+        batches = list(sampler)
+        assert sorted(i for b in batches for i in b) == list(range(1000))
+
+
+def test_len_matches_batches_and_only_last_batch_is_short():
+    lengths = random_lengths(1000)
+    for shuffle in (True, False):
+        sampler = LengthBucketSampler(lengths, batch_size=64, shuffle=shuffle, pool_batches=4)
+        sizes = sorted((len(b) for b in sampler), reverse=True)
+        assert len(sizes) == len(sampler) == 16  # ceil(1000 / 64)
+        assert sizes[:-1] == [64] * 15 and sizes[-1] == 1000 - 15 * 64
+
+
+def test_batches_hold_similar_lengths():
+    """Bucketed batches carry far less padding than randomly drawn ones."""
+    lengths = random_lengths(5000)
+
+    def padding_share(batches):
+        padded = sum(max(lengths[i] for i in b) * len(b) for b in batches)
+        return 1 - sum(lengths) / padded
+
+    bucketed = list(LengthBucketSampler(lengths, batch_size=64))
+    order = list(range(5000))
+    random.Random(1).shuffle(order)
+    unbucketed = [order[i:i + 64] for i in range(0, 5000, 64)]
+    assert padding_share(bucketed) < 0.05
+    assert padding_share(unbucketed) > 0.3
+
+
+def test_shuffled_batches_change_between_epochs():
+    sampler = LengthBucketSampler(random_lengths(1000), batch_size=64, pool_batches=4)
+    assert list(sampler) != list(sampler)
+
+
+def test_unshuffled_batches_are_fixed_and_sorted_by_length():
+    lengths = random_lengths(300)
+    sampler = LengthBucketSampler(lengths, batch_size=32, shuffle=False)
+    first = list(sampler)
+    assert first == list(sampler)
+    flat = [lengths[i] for b in first for i in b]
+    assert flat == sorted(lengths)
+
+
+def test_record_lengths_reads_frame_counts(tmp_path):
+    paths = []
+    for n in (19, 75, 457):
+        p = tmp_path / f'{n}.npy'
+        np.save(p, np.zeros((n, 1662), dtype='float32'))
+        paths.append(str(p))
+    assert record_lengths(paths) == [19, 75, 457]
+
+
+def test_train_epoch_and_evaluate_return_loss_and_accuracy():
+    """One epoch on a tiny dataset runs end to end and reports sane values."""
+    torch.manual_seed(0)
+    rng = np.random.default_rng(0)
+    items = [(rng.standard_normal((n, 8)).astype('float32'), n % 3) for n in range(5, 45)]
+    batches = [collate(items[i:i + 8]) for i in range(0, len(items), 8)]
+    model = SignLSTM(8, 3, lstm_sizes=(16, 16, 16), dense_sizes=(16,)).to(DEVICE)
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
+    use_amp = DEVICE.type == 'cuda'
+    scaler = torch.amp.GradScaler(DEVICE.type, enabled=use_amp)
+
+    loss, accuracy = train_epoch(model, batches, optimizer, nn.CrossEntropyLoss(), scaler, use_amp)
+    assert np.isfinite(loss) and loss > 0
+    assert 0.0 <= accuracy <= 1.0
+    assert 0.0 <= evaluate(model, batches, use_amp) <= 1.0

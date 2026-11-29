@@ -7,7 +7,12 @@ same as before (see sign_detect.SignLSTM / load_trained_model).
 Settings (.env):
     DATA_PATH    folder written by asl-collect / CollectData
     BATCH_SIZE   records per training batch (default 32)
+    LEARNING_RATE  Adam learning rate (default 0.001; raise it with larger batches)
     EPOCHS       maximum number of epochs (default 4000; --epochs overrides it)
+    MIXED_PRECISION  0 turns off float16 training on the GPU (default on)
+
+Batches group records of similar length (LengthBucketSampler) so they hold
+little padding, which keeps large batches small in memory and fast.
 
 Usage:
     asl-train
@@ -26,7 +31,7 @@ import torch
 from dotenv import load_dotenv
 from sklearn.model_selection import train_test_split
 from torch import nn
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 from torch.utils.tensorboard import SummaryWriter
 
 from asl_data.sign_detect import (
@@ -40,6 +45,7 @@ from asl_data.utils.stop_at_accuracy import StopAtAccuracy
 
 DEFAULT_BATCH_SIZE = 32
 DEFAULT_EPOCHS = 4000
+DEFAULT_LEARNING_RATE = 0.001
 # Videos used to estimate the per-feature mean/std. A few thousand videos
 # (hundreds of thousands of frames) give the same values as the full set.
 NORM_SAMPLE_VIDEOS = 5000
@@ -72,6 +78,52 @@ def split_records(paths, labels, test_size=0.05, seed=0):
     train_idx = train_idx + single
     return ([paths[i] for i in train_idx], [labels[i] for i in train_idx],
             [paths[i] for i in test_idx], [labels[i] for i in test_idx])
+
+
+def record_lengths(paths):
+    """Frame count of each record, read from the .npy headers only (not the data)."""
+    return [np.load(p, mmap_mode='r').shape[0] for p in paths]
+
+
+class LengthBucketSampler(Sampler):
+    """Yields batches of record indices whose frame counts are close together.
+
+    A batch is padded to its longest record, so mixing a 20-frame and a
+    450-frame video wastes most of the batch on padding. With shuffle=True,
+    each epoch shuffles the records, splits them into pools of pool_batches
+    batches, sorts each pool by length and cuts it into batches, then shuffles
+    the batch order: batches change every epoch but hold similar lengths.
+    With shuffle=False the batches are fixed and sorted by length (evaluation).
+    """
+
+    def __init__(self, lengths, batch_size, shuffle=True, pool_batches=50, seed=0):
+        self.lengths = list(lengths)
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.pool_size = batch_size * pool_batches
+        self.seed = seed
+        self.epoch = 0
+
+    def __len__(self):
+        # Pools are whole multiples of batch_size, so only the last batch is short
+        return (len(self.lengths) + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self):
+        indices = list(range(len(self.lengths)))
+        by_length = self.lengths.__getitem__
+        if self.shuffle:
+            rng = random.Random(self.seed + self.epoch)
+            self.epoch += 1
+            rng.shuffle(indices)
+            pools = [sorted(indices[i:i + self.pool_size], key=by_length)
+                     for i in range(0, len(indices), self.pool_size)]
+        else:
+            pools = [sorted(indices, key=by_length)]
+        batches = [pool[i:i + self.batch_size]
+                   for pool in pools for i in range(0, len(pool), self.batch_size)]
+        if self.shuffle:
+            rng.shuffle(batches)
+        return iter(batches)
 
 
 class KeypointDataset(Dataset):
@@ -114,16 +166,50 @@ def feature_stats(paths, max_videos=NORM_SAMPLE_VIDEOS, seed=0):
     return mean.astype(np.float32), (std + 1e-6).astype(np.float32)
 
 
-def evaluate(model, loader):
+def autocast(use_amp):
+    """Mixed precision: on the GPU, run the LSTM and Linear layers in float16
+    (Tensor Cores); losses and normalization stay in float32."""
+    return torch.autocast(DEVICE.type, dtype=torch.float16, enabled=use_amp)
+
+
+def train_epoch(model, loader, optimizer, loss_fn, scaler, use_amp=False):
+    """One pass over loader. Returns (mean loss, accuracy).
+
+    The running totals stay on the GPU and are read once at the end: calling
+    .item() every batch would make the CPU wait for the GPU at every step.
+    """
+    model.train()
+    total_loss = torch.zeros((), device=DEVICE)
+    correct = torch.zeros((), dtype=torch.long, device=DEVICE)
+    count = 0
+    for x, lengths, y in loader:
+        x = x.to(DEVICE, non_blocking=True)
+        y = y.to(DEVICE, non_blocking=True)
+        with autocast(use_amp):
+            logits = model(x, lengths)
+            loss = loss_fn(logits, y)
+        optimizer.zero_grad(set_to_none=True)
+        # The scaler keeps small float16 gradients from rounding to zero
+        scaler.scale(loss).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        total_loss += loss.detach() * len(y)
+        correct += (logits.argmax(dim=1) == y).sum()
+        count += len(y)
+    return total_loss.item() / count, correct.item() / count
+
+
+def evaluate(model, loader, use_amp=False):
     """Accuracy of model on every batch of loader."""
     model.eval()
-    correct = total = 0
-    with torch.no_grad():
+    correct = torch.zeros((), dtype=torch.long, device=DEVICE)
+    total = 0
+    with torch.no_grad(), autocast(use_amp):
         for x, lengths, y in loader:
-            logits = model(x.to(DEVICE), lengths)
-            correct += (logits.argmax(dim=1).cpu() == y).sum().item()
+            logits = model(x.to(DEVICE, non_blocking=True), lengths)
+            correct += (logits.argmax(dim=1) == y.to(DEVICE, non_blocking=True)).sum()
             total += len(y)
-    return correct / total if total else float('nan')
+    return correct.item() / total if total else float('nan')
 
 
 def positive_int_from_env(name, default):
@@ -138,6 +224,18 @@ def positive_int_from_env(name, default):
     return number
 
 
+def positive_float_from_env(name, default):
+    """Read a number > 0 from the environment (.env), or return default."""
+    value = os.getenv(name, str(default))
+    try:
+        number = float(value)
+    except ValueError:
+        raise SystemExit(f'{name} must be a number, got {value!r}') from None
+    if not number > 0:
+        raise SystemExit(f'{name} must be greater than 0, got {number}')
+    return number
+
+
 def train(epochs=None, workers=None):
     """Train a model. epochs=None reads EPOCHS from .env (default 4000)."""
     print('Training----------------')
@@ -147,11 +245,14 @@ def train(epochs=None, workers=None):
     if not data_path:
         raise SystemExit('DATA_PATH is not set (add it to .env).')
     batch_size = positive_int_from_env('BATCH_SIZE', DEFAULT_BATCH_SIZE)
+    learning_rate = positive_float_from_env('LEARNING_RATE', DEFAULT_LEARNING_RATE)
     if epochs is None:
         epochs = positive_int_from_env('EPOCHS', DEFAULT_EPOCHS)
     workers = min(8, os.cpu_count() or 1) if workers is None else workers
+    use_amp = DEVICE.type == 'cuda' and os.getenv('MIXED_PRECISION', '1') != '0'
     print(f'Data path:  {os.path.abspath(data_path)}')
-    print(f'Batch size: {batch_size}, max epochs: {epochs}, data loader workers: {workers}')
+    print(f'Batch size: {batch_size}, learning rate: {learning_rate:g}, max epochs: {epochs}, '
+          f'data loader workers: {workers}, mixed precision: {"on" if use_amp else "off"}')
 
     actions = load_actions(data_path)
     print(f'Actions: {len(actions)}')
@@ -170,17 +271,25 @@ def train(epochs=None, workers=None):
     model.feature_mean.copy_(torch.from_numpy(mean))
     model.feature_std.copy_(torch.from_numpy(std))
 
+    # Batch records of similar length together so little of each batch is padding
+    train_lengths, test_lengths = record_lengths(X_train), record_lengths(X_test)
     loader_args = {
-        'batch_size': batch_size,
         'collate_fn': collate,
         'num_workers': workers,
         'pin_memory': DEVICE.type == 'cuda',
         'persistent_workers': workers > 0,
     }
-    train_loader = DataLoader(KeypointDataset(X_train, y_train), shuffle=True, **loader_args)
-    test_loader = DataLoader(KeypointDataset(X_test, y_test), shuffle=False, **loader_args)
+    train_loader = DataLoader(KeypointDataset(X_train, y_train),
+                              batch_sampler=LengthBucketSampler(train_lengths, batch_size, shuffle=True),
+                              **loader_args)
+    test_loader = DataLoader(KeypointDataset(X_test, y_test),
+                             batch_sampler=LengthBucketSampler(test_lengths, batch_size, shuffle=False),
+                             **loader_args)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+    # fused Adam applies the mixed-precision gradient scaling on the GPU, so the
+    # scaler does not have to wait for the GPU to check for overflow each step
+    optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, fused=DEVICE.type == 'cuda')
+    scaler = torch.amp.GradScaler(DEVICE.type, enabled=use_amp)
     loss_fn = nn.CrossEntropyLoss()
     # Lower the learning rate when accuracy stops improving
     reduce_lr = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.2, patience=5, min_lr=0.0001)
@@ -193,22 +302,11 @@ def train(epochs=None, workers=None):
     best_accuracy = -1.0
 
     for epoch in range(1, epochs + 1):
-        model.train()
-        total_loss, correct = 0.0, 0
-        for x, lengths, y in train_loader:
-            y = y.to(DEVICE)
-            logits = model(x.to(DEVICE), lengths)
-            loss = loss_fn(logits, y)
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-            total_loss += loss.item() * len(y)
-            correct += (logits.argmax(dim=1) == y).sum().item()
-        accuracy = correct / len(X_train)
+        mean_loss, accuracy = train_epoch(model, train_loader, optimizer, loss_fn, scaler, use_amp)
         reduce_lr.step(accuracy)
-        print(f'Epoch {epoch}: loss {total_loss / len(X_train):.4f}  categorical_accuracy {accuracy:.4f}  '
+        print(f'Epoch {epoch}: loss {mean_loss:.4f}  categorical_accuracy {accuracy:.4f}  '
               f'lr {optimizer.param_groups[0]["lr"]:g}', flush=True)
-        writer.add_scalar('loss', total_loss / len(X_train), epoch)
+        writer.add_scalar('loss', mean_loss, epoch)
         writer.add_scalar('categorical_accuracy', accuracy, epoch)
         writer.add_scalar('lr', optimizer.param_groups[0]['lr'], epoch)
 
@@ -225,7 +323,7 @@ def train(epochs=None, workers=None):
 
     print('Done---------------------------')
     print('Test---------------------------')
-    print(f'Test accuracy: {evaluate(model, test_loader):.4f} ({len(X_test)} records)')
+    print(f'Test accuracy: {evaluate(model, test_loader, use_amp):.4f} ({len(X_test)} records)')
 
 
 def main() -> None:
