@@ -18,6 +18,9 @@ Settings (.env):
                                     eyebrows and nose (566)
                    hands_pose_lips  hands, upper-body pose and lips (338)
                    hands_pose       hands and upper-body pose only (218)
+    AUGMENT      0 turns off random changes to training records (default on:
+                 small rotation, scale, shift and speed change per video,
+                 see asl_data.augment)
 
 Test accuracy is measured every epoch. The saved model is the epoch with the
 best test accuracy, and the learning rate drops when test accuracy stalls.
@@ -45,6 +48,7 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset, Sampler
 from torch.utils.tensorboard import SummaryWriter
 
+from asl_data.augment import augment as augment_record
 from asl_data.sign_detect import (
     DEVICE,
     SignLSTM,
@@ -144,17 +148,25 @@ class LengthBucketSampler(Sampler):
 
 
 class KeypointDataset(Dataset):
-    """Loads one (frames, 1662) record from disk per item."""
+    """Loads one (frames, 1662) record from disk per item. With augment=True
+    each load returns a randomly changed copy (see asl_data.augment)."""
 
-    def __init__(self, paths, labels):
+    def __init__(self, paths, labels, augment=False):
         self.paths = paths
         self.labels = labels
+        self.augment = augment
 
     def __len__(self):
         return len(self.paths)
 
     def __getitem__(self, i):
-        return np.load(self.paths[i]), self.labels[i]
+        frames = np.load(self.paths[i])
+        if self.augment:
+            # Seed from torch's generator: DataLoader seeds it differently in
+            # every worker process, so workers never repeat each other's changes
+            rng = np.random.default_rng(int(torch.randint(0, 2**62, ())))
+            frames = augment_record(frames, rng)
+        return frames, self.labels[i]
 
 
 def collate(items):
@@ -299,10 +311,12 @@ def train(epochs=None, workers=None):
         raise SystemExit(f'FEATURES must be one of {", ".join(FEATURE_SETS)}, got {features!r}')
     workers = min(8, os.cpu_count() or 1) if workers is None else workers
     use_amp = DEVICE.type == 'cuda' and os.getenv('MIXED_PRECISION', '1') != '0'
+    use_augment = os.getenv('AUGMENT', '1') != '0'
     print(f'Data path:  {os.path.abspath(data_path)}')
     print(f'Batch size: {batch_size}, learning rate: {learning_rate:g}, max epochs: {epochs}, '
           f'early stop after {patience} epochs without improvement, '
-          f'data loader workers: {workers}, mixed precision: {"on" if use_amp else "off"}')
+          f'data loader workers: {workers}, mixed precision: {"on" if use_amp else "off"}, '
+          f'augmentation: {"on" if use_augment else "off"}')
 
     actions = load_actions(data_path)
     print(f'Actions: {len(actions)}')
@@ -335,7 +349,8 @@ def train(epochs=None, workers=None):
         'pin_memory': DEVICE.type == 'cuda',
         'persistent_workers': workers > 0,
     }
-    train_loader = DataLoader(KeypointDataset(X_train, y_train),
+    # Only training records are augmented; the test set stays as recorded
+    train_loader = DataLoader(KeypointDataset(X_train, y_train, augment=use_augment),
                               batch_sampler=LengthBucketSampler(train_lengths, batch_size, shuffle=True),
                               **loader_args)
     test_loader = DataLoader(KeypointDataset(X_test, y_test),
