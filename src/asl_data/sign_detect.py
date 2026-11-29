@@ -120,15 +120,28 @@ class SignLSTM(nn.Module):
     Inputs are standardized with the training data's per-feature mean and std
     (set by train.py, saved with the model). Without this the raw keypoints differ
     too little between words for the LSTM to learn.
+
+    The model always takes full frames of n_features numbers (1662 from
+    extract_keypoints). feature_index, if given, lists the frame columns it
+    actually uses (see mediapipe_utils.feature_indices); the rest are dropped
+    after standardizing. It is saved with the model, so callers never need to
+    select columns themselves.
     """
-    def __init__(self, n_features, n_classes, lstm_sizes=LSTM_SIZES, dense_sizes=DENSE_SIZES):
+    def __init__(self, n_features, n_classes, lstm_sizes=LSTM_SIZES, dense_sizes=DENSE_SIZES,
+                 feature_index=None):
         super().__init__()
         self.lstm_sizes = tuple(lstm_sizes)
         self.dense_sizes = tuple(dense_sizes)
         self.register_buffer('feature_mean', torch.zeros(n_features))
         self.register_buffer('feature_std', torch.ones(n_features))
+        if feature_index is None:
+            self.feature_index = None
+            n_inputs = n_features
+        else:
+            self.register_buffer('feature_index', torch.as_tensor(feature_index, dtype=torch.long))
+            n_inputs = len(feature_index)
         l1, l2, l3 = self.lstm_sizes
-        self.lstm1 = nn.LSTM(n_features, l1, batch_first=True)
+        self.lstm1 = nn.LSTM(n_inputs, l1, batch_first=True)
         self.lstm2 = nn.LSTM(l1, l2, batch_first=True)
         self.lstm3 = nn.LSTM(l2, l3, batch_first=True)
         # Each hidden Dense layer: Dropout (regularization) -> Linear -> ReLU.
@@ -143,6 +156,8 @@ class SignLSTM(nn.Module):
 
     def forward(self, x, lengths):
         x = (x - self.feature_mean) / self.feature_std
+        if self.feature_index is not None:
+            x = x.index_select(-1, self.feature_index)
         packed = pack_padded_sequence(x, lengths.cpu(), batch_first=True, enforce_sorted=False)
         packed, _ = self.lstm1(packed)
         packed, _ = self.lstm2(packed)
@@ -172,7 +187,9 @@ def load_trained_model(model_path=None):
     checkpoint = torch.load(model_path, map_location=DEVICE)
     model = SignLSTM(checkpoint['n_features'], len(checkpoint['actions']),
                      lstm_sizes=checkpoint.get('lstm_sizes', LEGACY_LSTM_SIZES),
-                     dense_sizes=checkpoint.get('dense_sizes', LEGACY_DENSE_SIZES)).to(DEVICE)
+                     dense_sizes=checkpoint.get('dense_sizes', LEGACY_DENSE_SIZES),
+                     # Models saved before feature sets existed use every column
+                     feature_index=checkpoint.get('feature_index')).to(DEVICE)
     model.load_state_dict(checkpoint['model_state'])
     model.eval()
     print(f'Loaded {model_path}')

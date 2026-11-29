@@ -48,3 +48,53 @@ def extract_keypoints(results):
     lh = np.array([[res.x, res.y, res.z] for res in results.left_hand_landmarks.landmark]).flatten() if results.left_hand_landmarks else np.zeros(21*3)
     rh = np.array([[res.x, res.y, res.z] for res in results.right_hand_landmarks.landmark]).flatten() if results.right_hand_landmarks else np.zeros(21*3)
     return np.concatenate([pose, face, lh, rh])
+
+# Column layout of one extract_keypoints() frame (1662 numbers):
+#   pose  33 points x (x, y, z, visibility)  columns    0-131
+#   face 468 points x (x, y, z)              columns  132-1535
+#   left hand  21 points x (x, y, z)         columns 1536-1598
+#   right hand 21 points x (x, y, z)         columns 1599-1661
+POSE_POINTS, POSE_VALUES = 33, 4
+FACE_POINTS, HAND_POINTS, XYZ = 468, 21, 3
+POSE_START = 0
+FACE_START = POSE_START + POSE_POINTS * POSE_VALUES
+LEFT_HAND_START = FACE_START + FACE_POINTS * XYZ
+RIGHT_HAND_START = LEFT_HAND_START + HAND_POINTS * XYZ
+N_KEYPOINT_VALUES = RIGHT_HAND_START + HAND_POINTS * XYZ  # 1662
+
+# Pose points 0-22 are the head, shoulders, arms and hands; 23-32 are the hips
+# and legs, which signing does not use (and are often out of frame)
+UPPER_BODY_POSE_POINTS = range(23)
+
+
+def _face_points(*connection_sets):
+    """Face mesh point numbers used by MediaPipe's FACEMESH_* connection sets."""
+    fm = mp.solutions.face_mesh_connections
+    return sorted({p for name in connection_sets for edge in getattr(fm, name) for p in edge})
+
+
+# Named input feature sets for the sign model. The full face mesh is 1404 of
+# the 1662 numbers, most of it cheeks and forehead that carry little about the
+# sign but make it easy for the model to memorize individual signers.
+FEATURE_SETS = {
+    'all': None,
+    'hands_pose': (),
+    'hands_pose_lips': ('FACEMESH_LIPS',),
+    'hands_pose_face': ('FACEMESH_LIPS', 'FACEMESH_LEFT_EYE', 'FACEMESH_RIGHT_EYE',
+                        'FACEMESH_LEFT_EYEBROW', 'FACEMESH_RIGHT_EYEBROW', 'FACEMESH_NOSE'),
+}
+
+
+def feature_indices(name):
+    """Sorted frame columns kept by feature set `name` (see FEATURE_SETS):
+    both hands, the upper-body pose, and the named face regions.
+    'all' keeps every column."""
+    if name not in FEATURE_SETS:
+        raise ValueError(f'unknown feature set {name!r}; choose from {", ".join(FEATURE_SETS)}')
+    face_regions = FEATURE_SETS[name]
+    if face_regions is None:
+        return list(range(N_KEYPOINT_VALUES))
+    columns = [POSE_START + p * POSE_VALUES + v for p in UPPER_BODY_POSE_POINTS for v in range(POSE_VALUES)]
+    columns += [FACE_START + p * XYZ + v for p in _face_points(*face_regions) for v in range(XYZ)]
+    columns += range(LEFT_HAND_START, N_KEYPOINT_VALUES)  # both hands
+    return sorted(columns)

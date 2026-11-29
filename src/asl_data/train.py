@@ -12,6 +12,12 @@ Settings (.env):
     MIXED_PRECISION  0 turns off float16 training on the GPU (default on)
     EARLY_STOP_PATIENCE  stop after this many epochs without a better test
                  accuracy (default 15)
+    FEATURES     which keypoints the model uses (default hands_pose_face):
+                   all              every value: pose, full face mesh, hands (1662)
+                   hands_pose_face  hands, upper-body pose, lips, eyes,
+                                    eyebrows and nose (566)
+                   hands_pose_lips  hands, upper-body pose and lips (338)
+                   hands_pose       hands and upper-body pose only (218)
 
 Test accuracy is measured every epoch. The saved model is the epoch with the
 best test accuracy, and the learning rate drops when test accuracy stalls.
@@ -46,11 +52,17 @@ from asl_data.sign_detect import (
     load_actions,
     make_batch,
 )
+from asl_data.utils.mediapipe_utils import (
+    FEATURE_SETS,
+    N_KEYPOINT_VALUES,
+    feature_indices,
+)
 
 DEFAULT_BATCH_SIZE = 32
 DEFAULT_EPOCHS = 4000
 DEFAULT_LEARNING_RATE = 0.001
 DEFAULT_EARLY_STOP_PATIENCE = 15
+DEFAULT_FEATURES = 'hands_pose_face'
 # Videos used to estimate the per-feature mean/std. A few thousand videos
 # (hundreds of thousands of frames) give the same values as the full set.
 NORM_SAMPLE_VIDEOS = 5000
@@ -282,6 +294,9 @@ def train(epochs=None, workers=None):
     if epochs is None:
         epochs = positive_int_from_env('EPOCHS', DEFAULT_EPOCHS)
     patience = positive_int_from_env('EARLY_STOP_PATIENCE', DEFAULT_EARLY_STOP_PATIENCE)
+    features = os.getenv('FEATURES', DEFAULT_FEATURES)
+    if features not in FEATURE_SETS:
+        raise SystemExit(f'FEATURES must be one of {", ".join(FEATURE_SETS)}, got {features!r}')
     workers = min(8, os.cpu_count() or 1) if workers is None else workers
     use_amp = DEVICE.type == 'cuda' and os.getenv('MIXED_PRECISION', '1') != '0'
     print(f'Data path:  {os.path.abspath(data_path)}')
@@ -298,7 +313,13 @@ def train(epochs=None, workers=None):
     print(f'{len(paths)} records: {len(X_train)} train, {len(X_test)} test')
 
     n_features = np.load(X_train[0], mmap_mode='r').shape[1]
-    model = SignLSTM(n_features, len(actions)).to(DEVICE)
+    feature_index = None if features == 'all' else feature_indices(features)
+    if feature_index is not None and n_features != N_KEYPOINT_VALUES:
+        raise SystemExit(f'FEATURES={features} needs {N_KEYPOINT_VALUES}-value frames from '
+                         f'extract_keypoints, but the records have {n_features}. Use FEATURES=all.')
+    model = SignLSTM(n_features, len(actions), feature_index=feature_index).to(DEVICE)
+    n_inputs = n_features if feature_index is None else len(feature_index)
+    print(f'Features: {features} ({n_inputs} of {n_features} values per frame)')
     print(f'Model: LSTM {list(model.lstm_sizes)}, Dense {list(model.dense_sizes)}, '
           f'{sum(p.numel() for p in model.parameters()):,} parameters')
     # Standardize inputs using training records only (test videos stay unseen)
@@ -356,6 +377,7 @@ def train(epochs=None, workers=None):
             torch.save({'model_state': model.state_dict(), 'actions': [str(a) for a in actions],
                         'n_features': n_features, 'lstm_sizes': list(model.lstm_sizes),
                         'dense_sizes': list(model.dense_sizes),
+                        'features': features, 'feature_index': feature_index,
                         'epoch': epoch, 'test_accuracy': test_accuracy}, model_path)
             print(f'  test_accuracy improved to {test_accuracy:.4f}, saved {model_path}')
         if early_stopping.should_stop:
