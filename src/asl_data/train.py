@@ -10,6 +10,11 @@ Settings (.env):
     LEARNING_RATE  Adam learning rate (default 0.001; raise it with larger batches)
     EPOCHS       maximum number of epochs (default 4000; --epochs overrides it)
     MIXED_PRECISION  0 turns off float16 training on the GPU (default on)
+    EARLY_STOP_PATIENCE  stop after this many epochs without a better test
+                 accuracy (default 15)
+
+Test accuracy is measured every epoch. The saved model is the epoch with the
+best test accuracy, and the learning rate drops when test accuracy stalls.
 
 Batches group records of similar length (LengthBucketSampler) so they hold
 little padding, which keeps large batches small in memory and fast.
@@ -41,11 +46,11 @@ from asl_data.sign_detect import (
     load_actions,
     make_batch,
 )
-from asl_data.utils.stop_at_accuracy import StopAtAccuracy
 
 DEFAULT_BATCH_SIZE = 32
 DEFAULT_EPOCHS = 4000
 DEFAULT_LEARNING_RATE = 0.001
+DEFAULT_EARLY_STOP_PATIENCE = 15
 # Videos used to estimate the per-feature mean/std. A few thousand videos
 # (hundreds of thousands of frames) give the same values as the full set.
 NORM_SAMPLE_VIDEOS = 5000
@@ -200,16 +205,44 @@ def train_epoch(model, loader, optimizer, loss_fn, scaler, use_amp=False):
 
 
 def evaluate(model, loader, use_amp=False):
-    """Accuracy of model on every batch of loader."""
+    """(mean loss, accuracy) of model over every batch of loader."""
     model.eval()
+    total_loss = torch.zeros((), device=DEVICE)
     correct = torch.zeros((), dtype=torch.long, device=DEVICE)
     total = 0
     with torch.no_grad(), autocast(use_amp):
         for x, lengths, y in loader:
+            y = y.to(DEVICE, non_blocking=True)
             logits = model(x.to(DEVICE, non_blocking=True), lengths)
-            correct += (logits.argmax(dim=1) == y.to(DEVICE, non_blocking=True)).sum()
+            total_loss += nn.functional.cross_entropy(logits, y, reduction='sum')
+            correct += (logits.argmax(dim=1) == y).sum()
             total += len(y)
-    return correct.item() / total if total else float('nan')
+    if not total:
+        return float('nan'), float('nan')
+    return total_loss.item() / total, correct.item() / total
+
+
+class EarlyStopping:
+    """Tracks the best test accuracy; stop once it has not improved for
+    `patience` epochs in a row."""
+
+    def __init__(self, patience):
+        self.patience = patience
+        self.best = float('-inf')
+        self.best_epoch = 0
+        self.bad_epochs = 0
+
+    def update(self, accuracy, epoch):
+        """Record this epoch's accuracy. Returns True when it is a new best."""
+        if accuracy > self.best:
+            self.best, self.best_epoch, self.bad_epochs = accuracy, epoch, 0
+            return True
+        self.bad_epochs += 1
+        return False
+
+    @property
+    def should_stop(self):
+        return self.bad_epochs >= self.patience
 
 
 def positive_int_from_env(name, default):
@@ -248,10 +281,12 @@ def train(epochs=None, workers=None):
     learning_rate = positive_float_from_env('LEARNING_RATE', DEFAULT_LEARNING_RATE)
     if epochs is None:
         epochs = positive_int_from_env('EPOCHS', DEFAULT_EPOCHS)
+    patience = positive_int_from_env('EARLY_STOP_PATIENCE', DEFAULT_EARLY_STOP_PATIENCE)
     workers = min(8, os.cpu_count() or 1) if workers is None else workers
     use_amp = DEVICE.type == 'cuda' and os.getenv('MIXED_PRECISION', '1') != '0'
     print(f'Data path:  {os.path.abspath(data_path)}')
     print(f'Batch size: {batch_size}, learning rate: {learning_rate:g}, max epochs: {epochs}, '
+          f'early stop after {patience} epochs without improvement, '
           f'data loader workers: {workers}, mixed precision: {"on" if use_amp else "off"}')
 
     actions = load_actions(data_path)
@@ -291,39 +326,46 @@ def train(epochs=None, workers=None):
     optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, fused=DEVICE.type == 'cuda')
     scaler = torch.amp.GradScaler(DEVICE.type, enabled=use_amp)
     loss_fn = nn.CrossEntropyLoss()
-    # Lower the learning rate when accuracy stops improving
+    # Lower the learning rate when test accuracy stops improving
     reduce_lr = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.2, patience=5, min_lr=0.0001)
-    stop_at_accuracy = StopAtAccuracy(target_accuracy=0.95)
+    # Stop when test accuracy has not improved for this many epochs
+    early_stopping = EarlyStopping(patience)
     model_path = f'best_model_{get_timestamp()}.pt'
     # TensorBoard log, one folder per run. View with: uv run tensorboard --logdir Logs
     log_dir = os.path.join('Logs', get_timestamp())
     writer = SummaryWriter(log_dir)
     print(f'TensorBoard log: {os.path.abspath(log_dir)}')
-    best_accuracy = -1.0
 
     for epoch in range(1, epochs + 1):
         mean_loss, accuracy = train_epoch(model, train_loader, optimizer, loss_fn, scaler, use_amp)
-        reduce_lr.step(accuracy)
+        # Measure on the held-out test records every epoch: training accuracy
+        # alone can keep rising while the model only memorizes its videos
+        test_loss, test_accuracy = evaluate(model, test_loader, use_amp)
+        reduce_lr.step(test_accuracy)
         print(f'Epoch {epoch}: loss {mean_loss:.4f}  categorical_accuracy {accuracy:.4f}  '
+              f'test_loss {test_loss:.4f}  test_accuracy {test_accuracy:.4f}  '
               f'lr {optimizer.param_groups[0]["lr"]:g}', flush=True)
         writer.add_scalar('loss', mean_loss, epoch)
         writer.add_scalar('categorical_accuracy', accuracy, epoch)
+        writer.add_scalar('test_loss', test_loss, epoch)
+        writer.add_scalar('test_accuracy', test_accuracy, epoch)
         writer.add_scalar('lr', optimizer.param_groups[0]['lr'], epoch)
 
-        # Save the model whenever accuracy improves
-        if accuracy > best_accuracy:
-            best_accuracy = accuracy
+        # Save the model whenever test accuracy improves
+        if early_stopping.update(test_accuracy, epoch):
             torch.save({'model_state': model.state_dict(), 'actions': [str(a) for a in actions],
                         'n_features': n_features, 'lstm_sizes': list(model.lstm_sizes),
-                        'dense_sizes': list(model.dense_sizes)}, model_path)
-            print(f'  categorical_accuracy improved to {accuracy:.4f}, saved {model_path}')
-        if stop_at_accuracy.should_stop(accuracy):
+                        'dense_sizes': list(model.dense_sizes),
+                        'epoch': epoch, 'test_accuracy': test_accuracy}, model_path)
+            print(f'  test_accuracy improved to {test_accuracy:.4f}, saved {model_path}')
+        if early_stopping.should_stop:
+            print(f'\nNo test_accuracy improvement for {patience} epochs, stopping.')
             break
     writer.close()
 
     print('Done---------------------------')
-    print('Test---------------------------')
-    print(f'Test accuracy: {evaluate(model, test_loader, use_amp):.4f} ({len(X_test)} records)')
+    print(f'Best test accuracy: {early_stopping.best:.4f} at epoch {early_stopping.best_epoch} '
+          f'({len(X_test)} records), saved in {model_path}')
 
 
 def main() -> None:

@@ -1,11 +1,19 @@
 import random
 
 import numpy as np
+import pytest
 import torch
 from torch import nn
 
 from asl_data.sign_detect import DEVICE, SignLSTM
-from asl_data.train import LengthBucketSampler, collate, evaluate, record_lengths, train_epoch
+from asl_data.train import (
+    EarlyStopping,
+    LengthBucketSampler,
+    collate,
+    evaluate,
+    record_lengths,
+    train_epoch,
+)
 
 
 def random_lengths(n, seed=0):
@@ -83,4 +91,42 @@ def test_train_epoch_and_evaluate_return_loss_and_accuracy():
     loss, accuracy = train_epoch(model, batches, optimizer, nn.CrossEntropyLoss(), scaler, use_amp)
     assert np.isfinite(loss) and loss > 0
     assert 0.0 <= accuracy <= 1.0
-    assert 0.0 <= evaluate(model, batches, use_amp) <= 1.0
+    test_loss, test_accuracy = evaluate(model, batches, use_amp)
+    assert np.isfinite(test_loss) and test_loss > 0
+    assert 0.0 <= test_accuracy <= 1.0
+
+
+def test_evaluate_matches_a_direct_computation():
+    """evaluate's loss and accuracy equal cross-entropy / argmax over all records."""
+    torch.manual_seed(0)
+    rng = np.random.default_rng(1)
+    items = [(rng.standard_normal((n, 8)).astype('float32'), n % 3) for n in range(5, 30)]
+    batches = [collate(items[i:i + 7]) for i in range(0, len(items), 7)]  # last batch is short
+    model = SignLSTM(8, 3, lstm_sizes=(16, 16, 16), dense_sizes=(16,)).to(DEVICE).eval()
+
+    with torch.no_grad():
+        logits = torch.cat([model(x.to(DEVICE), lengths) for x, lengths, _ in batches])
+    y = torch.tensor([label for _, label in items], device=DEVICE)
+    expected_loss = nn.functional.cross_entropy(logits, y).item()
+    expected_accuracy = (logits.argmax(dim=1) == y).float().mean().item()
+
+    loss, accuracy = evaluate(model, batches, use_amp=False)
+    assert loss == pytest.approx(expected_loss, rel=1e-5)
+    assert accuracy == pytest.approx(expected_accuracy)
+
+
+def test_early_stopping_tracks_best_and_stops_after_patience():
+    stopper = EarlyStopping(patience=3)
+    history = [0.10, 0.20, 0.15, 0.20, 0.25, 0.24, 0.24, 0.23]
+    improved = [stopper.update(acc, epoch) for epoch, acc in enumerate(history, start=1)]
+    # 0.20 at epoch 4 only ties the best, so it is not an improvement
+    assert improved == [True, True, False, False, True, False, False, False]
+    assert (stopper.best, stopper.best_epoch) == (0.25, 5)
+    assert stopper.should_stop  # epochs 6-8: three without improvement
+
+
+def test_early_stopping_counter_resets_on_improvement():
+    stopper = EarlyStopping(patience=2)
+    for epoch, acc in enumerate([0.5, 0.4, 0.6, 0.5], start=1):
+        stopper.update(acc, epoch)
+    assert not stopper.should_stop  # only one bad epoch since the 0.6 at epoch 3
