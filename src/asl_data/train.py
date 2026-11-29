@@ -24,6 +24,9 @@ Settings (.env):
     LABEL_SMOOTHING  share of the training target spread over the other
                  words, 0 to turn off (default 0.1). Stops the model from
                  pushing its answers to 100% sure, which it overfits by.
+    WEIGHT_DECAY  how strongly AdamW pulls the weights toward zero each step,
+                 0 to turn off (default 0.01). Keeps any single weight from
+                 growing large enough to memorize one video.
 
 Test accuracy is measured every epoch. The saved model is the epoch with the
 best test accuracy, and the learning rate drops when test accuracy stalls.
@@ -71,6 +74,7 @@ DEFAULT_LEARNING_RATE = 0.001
 DEFAULT_EARLY_STOP_PATIENCE = 15
 DEFAULT_FEATURES = 'hands_pose_face'
 DEFAULT_LABEL_SMOOTHING = 0.1
+DEFAULT_WEIGHT_DECAY = 0.01
 # Videos used to estimate the per-feature mean/std. A few thousand videos
 # (hundreds of thousands of frames) give the same values as the full set.
 NORM_SAMPLE_VIDEOS = 5000
@@ -309,6 +313,20 @@ def fraction_from_env(name, default):
     return number
 
 
+def make_optimizer(model, learning_rate, weight_decay):
+    """AdamW with weight decay on the weight matrices only. Biases just shift
+    a layer's output, so shrinking them toward zero does not prevent
+    overfitting; they are trained without decay."""
+    params = [p for p in model.parameters() if p.requires_grad]
+    groups = [
+        {'params': [p for p in params if p.ndim >= 2], 'weight_decay': weight_decay},
+        {'params': [p for p in params if p.ndim < 2], 'weight_decay': 0.0},
+    ]
+    # fused AdamW applies the mixed-precision gradient scaling on the GPU, so
+    # the scaler does not have to wait for the GPU to check for overflow each step
+    return torch.optim.AdamW(groups, lr=learning_rate, fused=DEVICE.type == 'cuda')
+
+
 def train(epochs=None, workers=None):
     """Train a model. epochs=None reads EPOCHS from .env (default 4000)."""
     print('Training----------------')
@@ -329,11 +347,13 @@ def train(epochs=None, workers=None):
     use_amp = DEVICE.type == 'cuda' and os.getenv('MIXED_PRECISION', '1') != '0'
     use_augment = os.getenv('AUGMENT', '1') != '0'
     label_smoothing = fraction_from_env('LABEL_SMOOTHING', DEFAULT_LABEL_SMOOTHING)
+    weight_decay = fraction_from_env('WEIGHT_DECAY', DEFAULT_WEIGHT_DECAY)
     print(f'Data path:  {os.path.abspath(data_path)}')
     print(f'Batch size: {batch_size}, learning rate: {learning_rate:g}, max epochs: {epochs}, '
           f'early stop after {patience} epochs without improvement, '
           f'data loader workers: {workers}, mixed precision: {"on" if use_amp else "off"}, '
-          f'augmentation: {"on" if use_augment else "off"}, label smoothing: {label_smoothing:g}')
+          f'augmentation: {"on" if use_augment else "off"}, label smoothing: {label_smoothing:g}, '
+          f'weight decay: {weight_decay:g}')
 
     actions = load_actions(data_path)
     print(f'Actions: {len(actions)}')
@@ -374,9 +394,7 @@ def train(epochs=None, workers=None):
                              batch_sampler=LengthBucketSampler(test_lengths, batch_size, shuffle=False),
                              **loader_args)
 
-    # fused Adam applies the mixed-precision gradient scaling on the GPU, so the
-    # scaler does not have to wait for the GPU to check for overflow each step
-    optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, fused=DEVICE.type == 'cuda')
+    optimizer = make_optimizer(model, learning_rate, weight_decay)
     scaler = torch.amp.GradScaler(DEVICE.type, enabled=use_amp)
     # Training loss only: test_loss stays plain cross-entropy, comparable across runs
     loss_fn = nn.CrossEntropyLoss(label_smoothing=label_smoothing)

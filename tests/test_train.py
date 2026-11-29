@@ -12,6 +12,7 @@ from asl_data.train import (
     collate,
     evaluate,
     fraction_from_env,
+    make_optimizer,
     record_lengths,
     train_epoch,
 )
@@ -147,3 +148,15 @@ def test_fraction_from_env_rejects_bad_values(monkeypatch, value):
     monkeypatch.setenv('LABEL_SMOOTHING', value)
     with pytest.raises(SystemExit, match='LABEL_SMOOTHING'):
         fraction_from_env('LABEL_SMOOTHING', 0.1)
+
+
+def test_optimizer_decays_weights_but_not_biases():
+    model = SignLSTM(10, 4, lstm_sizes=(8, 8, 8), dense_sizes=(8,))
+    optimizer = make_optimizer(model, learning_rate=0.001, weight_decay=0.05)
+    assert isinstance(optimizer, torch.optim.AdamW)
+    decay = {id(p): group['weight_decay'] for group in optimizer.param_groups for p in group['params']}
+    params = dict(model.named_parameters())
+    assert len(decay) == len(params)  # every parameter is trained, once
+    for name, p in params.items():
+        assert decay[id(p)] == (0.05 if p.ndim >= 2 else 0.0), name
+    assert all(group['lr'] == 0.001 for group in optimizer.param_groups)
