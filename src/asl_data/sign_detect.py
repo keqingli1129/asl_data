@@ -126,12 +126,18 @@ class SignLSTM(nn.Module):
     actually uses (see mediapipe_utils.feature_indices); the rest are dropped
     after standardizing. It is saved with the model, so callers never need to
     select columns themselves.
+
+    lstm_dropout, if above 0, randomly zeroes that share of each LSTM's output
+    (per frame) before the next LSTM, during training only. It has no weights,
+    so it does not change what is saved, and has no effect on predictions.
     """
     def __init__(self, n_features, n_classes, lstm_sizes=LSTM_SIZES, dense_sizes=DENSE_SIZES,
-                 feature_index=None):
+                 feature_index=None, lstm_dropout=0.0):
         super().__init__()
         self.lstm_sizes = tuple(lstm_sizes)
         self.dense_sizes = tuple(dense_sizes)
+        self.lstm_dropout = lstm_dropout
+        self.between_lstms = nn.Dropout(lstm_dropout)
         self.register_buffer('feature_mean', torch.zeros(n_features))
         self.register_buffer('feature_std', torch.ones(n_features))
         if feature_index is None:
@@ -160,9 +166,13 @@ class SignLSTM(nn.Module):
             x = x.index_select(-1, self.feature_index)
         packed = pack_padded_sequence(x, lengths.cpu(), batch_first=True, enforce_sorted=False)
         packed, _ = self.lstm1(packed)
-        packed, _ = self.lstm2(packed)
-        _, (h_n, _) = self.lstm3(packed)
+        packed, _ = self.lstm2(self._drop(packed))
+        _, (h_n, _) = self.lstm3(self._drop(packed))
         return self.head(h_n[-1])  # hidden state at each video's last real frame
+
+    def _drop(self, packed):
+        """Dropout on a packed sequence's frames (its .data holds only real frames, no padding)."""
+        return packed._replace(data=self.between_lstms(packed.data))
 
 def make_batch(sequences):
     """Pad a list of (frames, 1662) arrays into one tensor; also return the real lengths."""

@@ -160,3 +160,37 @@ def test_optimizer_decays_weights_but_not_biases():
     for name, p in params.items():
         assert decay[id(p)] == (0.05 if p.ndim >= 2 else 0.0), name
     assert all(group['lr'] == 0.001 for group in optimizer.param_groups)
+
+
+def lstm_outputs(model, n=2):
+    """n forward passes over the same batch."""
+    torch.manual_seed(1)
+    x, lengths = torch.randn(3, 6, 10, device=DEVICE), torch.tensor([6, 4, 2])
+    return [model(x, lengths) for _ in range(n)]
+
+
+def test_lstm_dropout_is_random_in_training_only():
+    # No Dense layers, so the head has no dropout of its own
+    torch.manual_seed(0)
+    model = SignLSTM(10, 4, lstm_sizes=(8, 8, 8), dense_sizes=(), lstm_dropout=0.5).to(DEVICE)
+    first, second = lstm_outputs(model.train())
+    assert not torch.allclose(first, second)  # a new dropout mask each pass
+    first, second = lstm_outputs(model.eval())
+    assert torch.equal(first, second)
+
+
+def test_no_lstm_dropout_by_default():
+    model = SignLSTM(10, 4, lstm_sizes=(8, 8, 8), dense_sizes=()).to(DEVICE).train()
+    assert model.lstm_dropout == 0
+    first, second = lstm_outputs(model)
+    assert torch.equal(first, second)
+
+
+def test_lstm_dropout_adds_no_weights():
+    """Same saved weights with or without it, so older checkpoints still load."""
+    torch.manual_seed(0)
+    plain = SignLSTM(10, 4, lstm_sizes=(8, 8, 8), dense_sizes=(8,)).to(DEVICE).eval()
+    dropped = SignLSTM(10, 4, lstm_sizes=(8, 8, 8), dense_sizes=(8,), lstm_dropout=0.3).to(DEVICE)
+    dropped.load_state_dict(plain.state_dict())
+    with torch.no_grad():
+        assert torch.equal(lstm_outputs(plain, 1)[0], lstm_outputs(dropped.eval(), 1)[0])

@@ -27,6 +27,10 @@ Settings (.env):
     WEIGHT_DECAY  how strongly AdamW pulls the weights toward zero each step,
                  0 to turn off (default 0.01). Keeps any single weight from
                  growing large enough to memorize one video.
+    LSTM_DROPOUT  share of each LSTM's outputs randomly zeroed before the next
+                 LSTM during training, 0 to turn off (default 0.2). The next
+                 layer cannot rely on any single value, so it learns
+                 several ways to recognize each sign.
 
 Test accuracy is measured every epoch. The saved model is the epoch with the
 best test accuracy, and the learning rate drops when test accuracy stalls.
@@ -75,6 +79,7 @@ DEFAULT_EARLY_STOP_PATIENCE = 15
 DEFAULT_FEATURES = 'hands_pose_face'
 DEFAULT_LABEL_SMOOTHING = 0.1
 DEFAULT_WEIGHT_DECAY = 0.01
+DEFAULT_LSTM_DROPOUT = 0.2
 # Videos used to estimate the per-feature mean/std. A few thousand videos
 # (hundreds of thousands of frames) give the same values as the full set.
 NORM_SAMPLE_VIDEOS = 5000
@@ -348,12 +353,13 @@ def train(epochs=None, workers=None):
     use_augment = os.getenv('AUGMENT', '1') != '0'
     label_smoothing = fraction_from_env('LABEL_SMOOTHING', DEFAULT_LABEL_SMOOTHING)
     weight_decay = fraction_from_env('WEIGHT_DECAY', DEFAULT_WEIGHT_DECAY)
+    lstm_dropout = fraction_from_env('LSTM_DROPOUT', DEFAULT_LSTM_DROPOUT)
     print(f'Data path:  {os.path.abspath(data_path)}')
     print(f'Batch size: {batch_size}, learning rate: {learning_rate:g}, max epochs: {epochs}, '
           f'early stop after {patience} epochs without improvement, '
           f'data loader workers: {workers}, mixed precision: {"on" if use_amp else "off"}, '
           f'augmentation: {"on" if use_augment else "off"}, label smoothing: {label_smoothing:g}, '
-          f'weight decay: {weight_decay:g}')
+          f'weight decay: {weight_decay:g}, LSTM dropout: {lstm_dropout:g}')
 
     actions = load_actions(data_path)
     print(f'Actions: {len(actions)}')
@@ -368,7 +374,8 @@ def train(epochs=None, workers=None):
     if feature_index is not None and n_features != N_KEYPOINT_VALUES:
         raise SystemExit(f'FEATURES={features} needs {N_KEYPOINT_VALUES}-value frames from '
                          f'extract_keypoints, but the records have {n_features}. Use FEATURES=all.')
-    model = SignLSTM(n_features, len(actions), feature_index=feature_index).to(DEVICE)
+    model = SignLSTM(n_features, len(actions), feature_index=feature_index,
+                     lstm_dropout=lstm_dropout).to(DEVICE)
     n_inputs = n_features if feature_index is None else len(feature_index)
     print(f'Features: {features} ({n_inputs} of {n_features} values per frame)')
     print(f'Model: LSTM {list(model.lstm_sizes)}, Dense {list(model.dense_sizes)}, '
@@ -427,7 +434,7 @@ def train(epochs=None, workers=None):
         if early_stopping.update(test_accuracy, epoch):
             torch.save({'model_state': model.state_dict(), 'actions': [str(a) for a in actions],
                         'n_features': n_features, 'lstm_sizes': list(model.lstm_sizes),
-                        'dense_sizes': list(model.dense_sizes),
+                        'dense_sizes': list(model.dense_sizes), 'lstm_dropout': lstm_dropout,
                         'features': features, 'feature_index': feature_index,
                         'epoch': epoch, 'test_accuracy': test_accuracy}, model_path)
             print(f'  test_accuracy improved to {test_accuracy:.4f}, saved {model_path}')
