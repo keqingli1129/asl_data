@@ -21,6 +21,8 @@ Settings (.env):
     AUGMENT      0 turns off random changes to training records (default on:
                  small rotation, scale, shift and speed change per video,
                  see asl_data.augment)
+    MIRROR       0 stops turning half the training records into their
+                 left-handed (mirrored) version (default on; needs AUGMENT)
     LABEL_SMOOTHING  share of the training target spread over the other
                  words, 0 to turn off (default 0.1). Stops the model from
                  pushing its answers to 100% sure, which it overfits by.
@@ -63,6 +65,7 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset, Sampler
 from torch.utils.tensorboard import SummaryWriter
 
+from asl_data.augment import MIRROR_PROBABILITY
 from asl_data.augment import augment as augment_record
 from asl_data.sign_detect import (
     DEVICE,
@@ -168,12 +171,14 @@ class LengthBucketSampler(Sampler):
 
 class KeypointDataset(Dataset):
     """Loads one (frames, 1662) record from disk per item. With augment=True
-    each load returns a randomly changed copy (see asl_data.augment)."""
+    each load returns a randomly changed copy (see asl_data.augment), mirrored
+    with probability mirror_prob."""
 
-    def __init__(self, paths, labels, augment=False):
+    def __init__(self, paths, labels, augment=False, mirror_prob=MIRROR_PROBABILITY):
         self.paths = paths
         self.labels = labels
         self.augment = augment
+        self.mirror_prob = mirror_prob
 
     def __len__(self):
         return len(self.paths)
@@ -184,7 +189,7 @@ class KeypointDataset(Dataset):
             # Seed from torch's generator: DataLoader seeds it differently in
             # every worker process, so workers never repeat each other's changes
             rng = np.random.default_rng(int(torch.randint(0, 2**62, ())))
-            frames = augment_record(frames, rng)
+            frames = augment_record(frames, rng, mirror_prob=self.mirror_prob)
         return frames, self.labels[i]
 
 
@@ -371,6 +376,7 @@ def train(epochs=None, workers=None):
     workers = min(8, os.cpu_count() or 1) if workers is None else workers
     use_amp = DEVICE.type == 'cuda' and os.getenv('MIXED_PRECISION', '1') != '0'
     use_augment = os.getenv('AUGMENT', '1') != '0'
+    mirror_prob = MIRROR_PROBABILITY if os.getenv('MIRROR', '1') != '0' else 0.0
     label_smoothing = fraction_from_env('LABEL_SMOOTHING', DEFAULT_LABEL_SMOOTHING)
     weight_decay = fraction_from_env('WEIGHT_DECAY', DEFAULT_WEIGHT_DECAY)
     lstm_dropout = fraction_from_env('LSTM_DROPOUT', DEFAULT_LSTM_DROPOUT)
@@ -380,7 +386,7 @@ def train(epochs=None, workers=None):
     print(f'Batch size: {batch_size}, learning rate: {learning_rate:g}, max epochs: {epochs}, '
           f'early stop after {patience} epochs without improvement, '
           f'data loader workers: {workers}, mixed precision: {"on" if use_amp else "off"}, '
-          f'augmentation: {"on" if use_augment else "off"}, label smoothing: {label_smoothing:g}, '
+          f'augmentation: {f"on, mirror {mirror_prob:g}" if use_augment else "off"}, label smoothing: {label_smoothing:g}, '
           f'weight decay: {weight_decay:g}, LSTM dropout: {lstm_dropout:g}')
 
     actions = load_actions(data_path)
@@ -416,7 +422,7 @@ def train(epochs=None, workers=None):
         'persistent_workers': workers > 0,
     }
     # Only training records are augmented; the test set stays as recorded
-    train_loader = DataLoader(KeypointDataset(X_train, y_train, augment=use_augment),
+    train_loader = DataLoader(KeypointDataset(X_train, y_train, augment=use_augment, mirror_prob=mirror_prob),
                               batch_sampler=LengthBucketSampler(train_lengths, batch_size, shuffle=True),
                               **loader_args)
     test_loader = DataLoader(KeypointDataset(X_test, y_test),

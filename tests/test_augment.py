@@ -2,8 +2,15 @@ import numpy as np
 import pytest
 import torch
 
-from asl_data.augment import affine_points, augment, change_speed, transform_frames
+from asl_data.augment import (
+    affine_points,
+    augment,
+    change_speed,
+    mirror_frames,
+    transform_frames,
+)
 from asl_data.train import KeypointDataset
+from asl_data.utils.face_mirror import FACE_MIRROR
 from asl_data.utils.mediapipe_utils import (
     FACE_START,
     LEFT_HAND_START,
@@ -85,9 +92,12 @@ def test_augment_stays_within_limits():
         out = augment(frames, np.random.default_rng(seed))
         assert out.shape[1] == N_KEYPOINT_VALUES
         assert round(40 / 1.2) <= len(out) <= round(40 / 0.8)
-        assert not out[:, LEFT_HAND_START:RIGHT_HAND_START].any()
+        # The undetected hand stays empty: the left one, or the right one if mirrored
+        left, right = out[:, LEFT_HAND_START:RIGHT_HAND_START], out[:, RIGHT_HAND_START:]
+        assert left.any() != right.any()
         # Every detected coordinate stays near its original 0.2-0.8 range
-        xy = out[:, RIGHT_HAND_START:].reshape(len(out), 21, 3)[..., :2]
+        hand = right if right.any() else left
+        xy = hand.reshape(len(out), 21, 3)[..., :2]
         assert xy.min() > 0.0 and xy.max() < 1.0
 
 
@@ -103,3 +113,68 @@ def test_dataset_augments_training_records_only(tmp_path):
     assert label == 7
     assert first.shape != second.shape or not np.allclose(first, second)  # new change every load
     assert np.array_equal(test[0][0], np.load(path))  # test records are untouched
+
+
+def pose_point(frames, i):
+    return frames[:, i * 4:i * 4 + 4]  # x, y, z, visibility
+
+
+def face_point(frames, i):
+    return frames[:, FACE_START + i * 3:FACE_START + i * 3 + 3]
+
+
+def test_mirror_flips_x_and_swaps_pose_sides():
+    frames = record()
+    out = mirror_frames(frames)
+    # Left wrist (15) becomes the right wrist (16): x flipped, y, z and visibility kept
+    left_wrist = pose_point(frames, 15)
+    assert np.allclose(pose_point(out, 16), np.column_stack([1 - left_wrist[:, 0], left_wrist[:, 1:]]))
+    # The nose (0) is on the center line: it stays point 0
+    nose = pose_point(frames, 0)
+    assert np.allclose(pose_point(out, 0)[:, 0], 1 - nose[:, 0])
+
+
+def test_mirror_swaps_the_hands():
+    frames = record(missing_left_hand=True)
+    out = mirror_frames(frames)
+    old_right = frames[:, RIGHT_HAND_START:].reshape(len(frames), 21, 3)
+    new_left = out[:, LEFT_HAND_START:RIGHT_HAND_START].reshape(len(frames), 21, 3)
+    assert np.allclose(new_left[..., 0], 1 - old_right[..., 0])
+    assert np.allclose(new_left[..., 1:], old_right[..., 1:])
+    assert not out[:, RIGHT_HAND_START:].any()  # the missing hand is now the right one
+
+
+def test_mirror_swaps_face_sides():
+    frames = record()
+    out = mirror_frames(frames)
+    for point, partner in [(33, 263), (61, 291), (1, 1)]:  # eye corner, mouth corner, nose tip
+        old = face_point(frames, point)
+        assert np.allclose(face_point(out, partner), np.column_stack([1 - old[:, 0], old[:, 1:]]))
+
+
+def test_mirroring_twice_gives_back_the_record():
+    frames = record()
+    assert np.allclose(mirror_frames(mirror_frames(frames)), frames, atol=1e-6)
+
+
+def test_face_mirror_map_matches_mediapipe_regions():
+    from mediapipe.python.solutions import face_mesh_connections as fm
+
+    def points(connections):
+        return {p for edge in connections for p in edge}
+
+    assert sorted(FACE_MIRROR) == list(range(468))
+    assert all(FACE_MIRROR[FACE_MIRROR[i]] == i for i in range(468))
+    for region, other in [('LEFT_EYE', 'RIGHT_EYE'), ('LEFT_EYEBROW', 'RIGHT_EYEBROW'),
+                          ('LIPS', 'LIPS'), ('NOSE', 'NOSE'), ('FACE_OVAL', 'FACE_OVAL')]:
+        mirrored = {FACE_MIRROR[p] for p in points(getattr(fm, f'FACEMESH_{region}'))}
+        assert mirrored == points(getattr(fm, f'FACEMESH_{other}')), region
+
+
+@pytest.mark.parametrize(('mirror_prob', 'low', 'high'), [(0.0, 0, 0), (1.0, 200, 200), (0.5, 80, 120)])
+def test_augment_mirrors_with_the_given_probability(mirror_prob, low, high):
+    frames = record(missing_left_hand=True)
+    mirrored = sum(
+        augment(frames, np.random.default_rng(seed), mirror_prob=mirror_prob)[:, LEFT_HAND_START:RIGHT_HAND_START].any()
+        for seed in range(200))
+    assert low <= mirrored <= high

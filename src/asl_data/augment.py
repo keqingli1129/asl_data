@@ -6,6 +6,10 @@ stands, how large they appear, a small camera tilt, how fast they sign) means
 no two epochs see the same numbers, so the model has to learn what the sign
 looks like rather than what one video looks like.
 
+Mirroring a record turns it into the same sign made by a left-handed signer
+(a left-handed signer's sign is the mirror image of a right-handed one's),
+so every word is also seen signed with the other hand.
+
 Works on whole extract_keypoints() frames (1662 values, layout in
 mediapipe_utils). MediaPipe stores x and y as fractions of the image width and
 height (0-1), z on roughly the same scale as x, and all zeros for a point it
@@ -16,11 +20,15 @@ from __future__ import annotations
 
 import numpy as np
 
+from asl_data.utils.face_mirror import FACE_MIRROR
 from asl_data.utils.mediapipe_utils import (
     FACE_START,
+    HAND_POINTS,
+    LEFT_HAND_START,
     N_KEYPOINT_VALUES,
     POSE_POINTS,
     POSE_VALUES,
+    RIGHT_HAND_START,
     XYZ,
 )
 
@@ -29,6 +37,7 @@ MAX_ROTATION_DEG = 10.0  # camera tilt, either direction
 SCALE_RANGE = (0.9, 1.1)  # signer appears up to 10% smaller or larger
 MAX_SHIFT = 0.05  # move up to 5% of the image width / height
 SPEED_RANGE = (0.8, 1.2)  # play up to 20% slower or faster
+MIRROR_PROBABILITY = 0.5  # share of records turned into the left-handed version
 
 IMAGE_CENTER = np.array([0.5, 0.5], dtype=np.float32)
 
@@ -39,6 +48,35 @@ X_COLUMNS = np.concatenate([
     np.arange(POSE_POINTS) * POSE_VALUES,
     np.arange(FACE_START, N_KEYPOINT_VALUES, XYZ),
 ])
+
+
+# MediaPipe pose points that swap when mirrored (left, right): eyes, ears,
+# mouth corners, shoulders, elbows, wrists, fingers, hips, knees, ankles,
+# heels, feet. The nose (0) is on the center line and stays.
+POSE_MIRROR_PAIRS = ((1, 4), (2, 5), (3, 6), (7, 8), (9, 10), (11, 12), (13, 14), (15, 16),
+                     (17, 18), (19, 20), (21, 22), (23, 24), (25, 26), (27, 28), (29, 30), (31, 32))
+
+
+def _mirror_columns():
+    """For each frame column, the column whose value it takes in the mirrored
+    record: each pose and face point takes its partner's values, and the left
+    and right hands trade places."""
+    source = np.arange(N_KEYPOINT_VALUES)
+    pose_partner = list(range(POSE_POINTS))
+    for left, right in POSE_MIRROR_PAIRS:
+        pose_partner[left], pose_partner[right] = right, left
+    for point, partner in enumerate(pose_partner):
+        source[point * POSE_VALUES:(point + 1) * POSE_VALUES] = np.arange(POSE_VALUES) + partner * POSE_VALUES
+    for point, partner in enumerate(FACE_MIRROR):
+        start = FACE_START + point * XYZ
+        source[start:start + XYZ] = np.arange(XYZ) + FACE_START + partner * XYZ
+    hand_values = HAND_POINTS * XYZ
+    source[LEFT_HAND_START:RIGHT_HAND_START] = np.arange(hand_values) + RIGHT_HAND_START
+    source[RIGHT_HAND_START:] = np.arange(hand_values) + LEFT_HAND_START
+    return source
+
+
+MIRROR_COLUMNS = _mirror_columns()
 
 
 def _affine(x, y, z, angle_deg, scale, shift):
@@ -80,6 +118,18 @@ def transform_frames(frames, angle_deg=0.0, scale=1.0, shift=(0.0, 0.0)):
     return out
 
 
+def mirror_frames(frames):
+    """The record as if filmed in a mirror: the same sign made with the other
+    hand. x becomes 1 - x for every point, and left and right trade places
+    (hands, pose points, face points), so the person's left side is still
+    labeled left. Undetected points stay zero."""
+    out = np.asarray(frames, dtype=np.float32)[:, MIRROR_COLUMNS]  # copies
+    x, y, z = out[:, X_COLUMNS], out[:, X_COLUMNS + 1], out[:, X_COLUMNS + 2]
+    missing = (x == 0) & (y == 0) & (z == 0)
+    out[:, X_COLUMNS] = np.where(missing, 0, 1 - x)
+    return out
+
+
 def change_speed(frames, factor):
     """Resample a record to about len(frames) / factor frames: factor > 1 plays
     faster (fewer frames), < 1 slower (frames repeated). Keeps at least one frame."""
@@ -90,9 +140,12 @@ def change_speed(frames, factor):
 
 
 def augment(frames, rng, max_rotation_deg=MAX_ROTATION_DEG, scale_range=SCALE_RANGE,
-            max_shift=MAX_SHIFT, speed_range=SPEED_RANGE):
+            max_shift=MAX_SHIFT, speed_range=SPEED_RANGE, mirror_prob=MIRROR_PROBABILITY):
     """A randomly changed copy of a (frames, 1662) record: one random rotation,
-    scale and shift for the whole video, and a random playback speed."""
+    scale and shift for the whole video, a random playback speed, and with
+    probability mirror_prob the left-handed (mirrored) version."""
+    if rng.random() < mirror_prob:
+        frames = mirror_frames(frames)
     # Change speed first: a faster video has fewer frames left to transform
     frames = change_speed(frames, rng.uniform(*speed_range))
     return transform_frames(
