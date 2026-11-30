@@ -9,7 +9,9 @@ from dotenv import load_dotenv
 from torch import nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_sequence
 
+from asl_data.augment import X_COLUMNS
 from asl_data.utils import mediapipe_utils as mpfs
+from asl_data.utils.mediapipe_utils import POSE_VALUES
 from asl_data.utils.videos import ACTIONS_FILE, list_videos, replace_with_retry
 
 # Train and predict on the GPU when there is one
@@ -110,6 +112,51 @@ DENSE_SIZES = (256,)
 LEGACY_LSTM_SIZES = (64, 128, 64)
 LEGACY_DENSE_SIZES = (64, 32)
 
+# MediaPipe pose points used to place and size the signer
+LEFT_SHOULDER, RIGHT_SHOULDER = 11, 12
+# Assumed for a video where the shoulders are never found: a signer in the
+# middle of the image whose shoulders span 0.4 of its width (the median in
+# the ASL Citizen records is 0.41)
+TYPICAL_SHOULDER_WIDTH = 0.4
+
+
+def normalize_to_body(x):
+    """Express every point relative to the signer's body instead of the image.
+
+    x is a padded batch, shape (videos, frames, 1662). For each video, the
+    center between the shoulders (averaged over the frames where MediaPipe
+    found both shoulders) becomes (0, 0), and the average shoulder width
+    becomes 1: x and y become (value - center) / width, z becomes z / width.
+    So a signer who stands off to one side, or sits closer to the camera,
+    gives the same numbers as one in the middle at the usual distance.
+
+    One center and width per video, not per frame, so the body's own
+    movement (leaning, turning) is kept. Frames without shoulders (padding,
+    missed detections) do not count toward them. Undetected points stay
+    zero and pose visibility is unchanged. Returns a new tensor.
+    """
+    left = x[..., LEFT_SHOULDER * POSE_VALUES:LEFT_SHOULDER * POSE_VALUES + 3]
+    right = x[..., RIGHT_SHOULDER * POSE_VALUES:RIGHT_SHOULDER * POSE_VALUES + 3]
+    found = ((left != 0).any(-1) & (right != 0).any(-1)).to(x.dtype)  # (videos, frames)
+    count = found.sum(1)
+    frames_used = count.clamp(min=1)
+    center = (((left[..., :2] + right[..., :2]) / 2) * found[..., None]).sum(1) / frames_used[:, None]
+    width = (torch.linalg.vector_norm(left[..., :2] - right[..., :2], dim=-1) * found).sum(1) / frames_used
+    has_body = count > 0
+    center = torch.where(has_body[:, None], center, torch.full_like(center, 0.5))
+    width = torch.where(has_body, width, torch.full_like(width, TYPICAL_SHOULDER_WIDTH)).clamp(min=1e-3)
+
+    columns = torch.as_tensor(X_COLUMNS, device=x.device)
+    px, py, pz = x[..., columns], x[..., columns + 1], x[..., columns + 2]
+    missing = (px == 0) & (py == 0) & (pz == 0)
+    width = width[:, None, None]
+    out = x.clone()
+    out[..., columns] = torch.where(missing, 0, (px - center[:, None, None, 0]) / width)
+    out[..., columns + 1] = torch.where(missing, 0, (py - center[:, None, None, 1]) / width)
+    out[..., columns + 2] = torch.where(missing, 0, pz / width)
+    return out
+
+
 class SignLSTM(nn.Module):
     """Three stacked LSTMs (default 256 -> 256 -> 256), then hidden Dense layers
     (default one of 256) -> one output per action.
@@ -136,10 +183,15 @@ class SignLSTM(nn.Module):
     next, and the head sees the forward reading's state at the last frame
     joined with the backward reading's state at the first frame, so the
     start of the sign counts as much as the end.
+
+    body_norm=True first places each video relative to the signer's body
+    (normalize_to_body), before standardizing. It has no weights; it is
+    saved with the model so predictions get the same treatment.
     """
     def __init__(self, n_features, n_classes, lstm_sizes=LSTM_SIZES, dense_sizes=DENSE_SIZES,
-                 feature_index=None, lstm_dropout=0.0, bidirectional=False):
+                 feature_index=None, lstm_dropout=0.0, bidirectional=False, body_norm=False):
         super().__init__()
+        self.body_norm = body_norm
         self.lstm_sizes = tuple(lstm_sizes)
         self.dense_sizes = tuple(dense_sizes)
         self.bidirectional = bidirectional
@@ -169,6 +221,8 @@ class SignLSTM(nn.Module):
         self.head = nn.Sequential(*layers)
 
     def forward(self, x, lengths):
+        if self.body_norm:
+            x = normalize_to_body(x)
         x = (x - self.feature_mean) / self.feature_std
         if self.feature_index is not None:
             x = x.index_select(-1, self.feature_index)
@@ -212,7 +266,9 @@ def load_trained_model(model_path=None):
                      # Models saved before feature sets existed use every column
                      feature_index=checkpoint.get('feature_index'),
                      # Models saved before bidirectional existed read forward only
-                     bidirectional=checkpoint.get('bidirectional', False)).to(DEVICE)
+                     bidirectional=checkpoint.get('bidirectional', False),
+                     # Models saved before body normalization existed use image positions
+                     body_norm=checkpoint.get('body_norm', False)).to(DEVICE)
     model.load_state_dict(checkpoint['model_state'])
     model.eval()
     print(f'Loaded {model_path}')

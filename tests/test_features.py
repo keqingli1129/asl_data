@@ -158,3 +158,89 @@ def test_live_detection_sees_the_camera_frame_unflipped():
     assert (shown[:, -1] == (255, 0, 0)).all() and not shown[:, 0].any()  # display is mirrored
     assert results.pose_landmarks is None
     assert (frame[:, 0] == (255, 0, 0)).all()  # the camera frame itself is untouched
+
+
+def body_record(n_frames=10, seed=0):
+    """Random keypoints (0.2-0.8) with the shoulders (pose 11 and 12) at
+    (0.4, 0.5) and (0.6, 0.5): center (0.5, 0.5), width 0.2. Left hand undetected."""
+    rng = np.random.default_rng(seed)
+    frames = rng.uniform(0.2, 0.8, size=(n_frames, N_KEYPOINT_VALUES)).astype('float32')
+    frames[:, 11 * 4:11 * 4 + 3] = (0.4, 0.5, 0.1)
+    frames[:, 12 * 4:12 * 4 + 3] = (0.6, 0.5, 0.1)
+    frames[:, LEFT_HAND_START:LEFT_HAND_START + 63] = 0
+    return frames
+
+
+def normalized(frames):
+    from asl_data.sign_detect import normalize_to_body
+    return normalize_to_body(torch.as_tensor(frames)[None])[0].numpy()
+
+
+def test_body_normalization_centers_on_the_shoulders_and_scales_by_their_width():
+    frames = body_record()
+    out = normalized(frames)
+    assert np.allclose(out[:, 11 * 4:11 * 4 + 3], (-0.5, 0.0, 0.5))  # (0.4-0.5)/0.2, 0, 0.1/0.2
+    assert np.allclose(out[:, 12 * 4:12 * 4 + 3], (0.5, 0.0, 0.5))
+    nose = frames[:, FACE_START + 3:FACE_START + 6]  # face point 1, nose tip
+    assert np.allclose(out[:, FACE_START + 3:FACE_START + 6],
+                       np.column_stack([(nose[:, 0] - 0.5) / 0.2, (nose[:, 1] - 0.5) / 0.2, nose[:, 2] / 0.2]),
+                       atol=1e-5)
+    assert not out[:, LEFT_HAND_START:LEFT_HAND_START + 63].any()  # undetected stays zero
+    visibility = frames[:, :FACE_START].reshape(-1, 33, 4)[..., 3]
+    assert np.array_equal(out[:, :FACE_START].reshape(-1, 33, 4)[..., 3], visibility)  # untouched
+
+
+def test_body_normalization_removes_where_the_signer_stands_and_their_size():
+    from asl_data.augment import transform_frames
+    frames = body_record()
+    moved = transform_frames(frames, scale=1.3, shift=(0.07, -0.04))  # bigger and off to one side
+    assert np.allclose(normalized(moved), normalized(frames), atol=1e-4)
+
+
+def test_body_normalization_uses_only_frames_with_shoulders():
+    """Padding and frames where MediaPipe missed the body do not move the center."""
+    frames = body_record()
+    with_gaps = np.concatenate([frames, np.zeros((5, N_KEYPOINT_VALUES), dtype='float32')])
+    with_gaps[3] = 0
+    out = normalized(with_gaps)
+    keep = [i for i in range(10) if i != 3]
+    assert np.allclose(out[keep], normalized(frames)[keep])
+    assert not out[3].any() and not out[10:].any()
+
+
+def test_body_normalization_without_shoulders_assumes_a_typical_signer():
+    from asl_data.sign_detect import TYPICAL_SHOULDER_WIDTH
+    frames = body_record()
+    frames[:, :FACE_START] = 0  # no pose at all
+    out = normalized(frames)
+    nose = frames[:, FACE_START + 3]
+    assert np.allclose(out[:, FACE_START + 3], (nose - 0.5) / TYPICAL_SHOULDER_WIDTH, atol=1e-5)
+    assert np.isfinite(out).all()
+
+
+def test_body_normalized_model_ignores_position_and_size():
+    from asl_data.augment import transform_frames
+    torch.manual_seed(0)
+    model = SignLSTM(N_KEYPOINT_VALUES, 3, body_norm=True, **SMALL).to(DEVICE).eval()
+    frames = body_record()
+    moved = transform_frames(frames, scale=0.8, shift=(-0.05, 0.03))
+
+    def run(f):
+        x, lengths = make_batch([f])
+        with torch.no_grad():
+            return model(x.to(DEVICE), lengths)
+
+    assert torch.allclose(run(frames), run(moved), atol=1e-4)
+    plain = SignLSTM(N_KEYPOINT_VALUES, 3, **SMALL).to(DEVICE).eval()
+    plain.load_state_dict(model.state_dict())
+    x, lengths = make_batch([moved])
+    with torch.no_grad():
+        assert not torch.allclose(plain(x.to(DEVICE), lengths), run(frames), atol=1e-4)
+
+
+def test_checkpoint_round_trip_keeps_body_normalization(tmp_path):
+    model = SignLSTM(N_KEYPOINT_VALUES, 3, body_norm=True, **SMALL)
+    save_checkpoint(tmp_path / 'norm.pt', model, {'body_norm': True})
+    assert load_trained_model(tmp_path / 'norm.pt')[0].body_norm
+    save_checkpoint(tmp_path / 'old.pt', SignLSTM(N_KEYPOINT_VALUES, 3, **SMALL), {})
+    assert not load_trained_model(tmp_path / 'old.pt')[0].body_norm

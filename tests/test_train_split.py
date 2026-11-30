@@ -5,7 +5,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from asl_data.train_split import final_report, load_split_files, split_signers
+from asl_data.train_split import (
+    feature_stats,
+    final_report,
+    load_split_files,
+    split_signers,
+)
 
 
 def write_csv(path, header, rows):
@@ -82,3 +87,20 @@ def test_final_report_with_the_random_split_warns_it_is_optimistic():
     assert report.splitlines()[0] == 'Best test accuracy: 0.7882 at epoch 105 (4170 records)'
     assert 'optimistic' in report and 'same signers as training' in report and 'SPLIT_DIR' in report
     assert report.splitlines()[-1] == 'Saved in best.pt'
+
+
+def test_feature_stats_of_body_normalized_records(tmp_path):
+    """With body normalization the model standardizes normalized frames, so the
+    statistics must come from normalized frames too."""
+    rng = np.random.default_rng(0)
+    paths = []
+    for i, (cx, width) in enumerate([(0.4, 0.3), (0.6, 0.5)]):  # two signers, different place and size
+        frames = rng.uniform(0.2, 0.8, size=(20, 1662)).astype('float32')
+        frames[:, 44:47] = (cx - width / 2, 0.5, 0.0)  # left shoulder (pose 11)
+        frames[:, 48:51] = (cx + width / 2, 0.5, 0.0)  # right shoulder (pose 12)
+        paths.append(str(tmp_path / f'{i}.npy'))
+        np.save(paths[-1], frames)
+    _, raw_std = feature_stats(paths)
+    mean, std = feature_stats(paths, body_norm=True)
+    assert raw_std[44] > 0.05  # left shoulder x differs between the two signers
+    assert mean[44] == pytest.approx(-0.5, abs=1e-5) and std[44] < 1e-4  # same after normalizing
