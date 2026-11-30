@@ -11,7 +11,13 @@ from torch.nn.utils.rnn import pack_padded_sequence, pad_sequence
 
 from asl_data.augment import X_COLUMNS
 from asl_data.utils import mediapipe_utils as mpfs
-from asl_data.utils.mediapipe_utils import POSE_VALUES
+from asl_data.utils.mediapipe_utils import (
+    HAND_POINTS,
+    LEFT_HAND_START,
+    POSE_VALUES,
+    RIGHT_HAND_START,
+    XYZ,
+)
 from asl_data.utils.videos import ACTIONS_FILE, list_videos, replace_with_retry
 
 # Train and predict on the GPU when there is one
@@ -157,6 +163,44 @@ def normalize_to_body(x):
     return out
 
 
+# Hand points that set a hand's size: the wrist and the middle finger's
+# knuckle, a distance that stays the same whatever the fingers do
+WRIST, MIDDLE_KNUCKLE = 0, 9
+HAND_SHAPE_VALUES = 2 * HAND_POINTS * XYZ  # 126: both hands, x y z per point
+
+
+def hand_shapes(x):
+    """Each hand's shape on its own, apart from where the hand is.
+
+    x is a batch of frames, shape (..., 1662). For each hand and frame,
+    every point is measured from that hand's wrist and divided by the hand's
+    size (wrist to middle knuckle), so the same handshape gives the same
+    numbers anywhere in the image and for any size of hand. The hand's
+    turn (which way it points, palm in or out) is kept, since it is part of
+    the sign. Returns (..., 126): left hand then right, x y z per point;
+    zeros for a hand MediaPipe did not find.
+    """
+    shapes = []
+    for start in (LEFT_HAND_START, RIGHT_HAND_START):
+        hand = x[..., start:start + HAND_POINTS * XYZ].unflatten(-1, (HAND_POINTS, XYZ))
+        found = (hand != 0).any(-1).any(-1)[..., None, None]
+        size = torch.linalg.vector_norm(hand[..., MIDDLE_KNUCKLE, :] - hand[..., WRIST, :], dim=-1)
+        shape = (hand - hand[..., WRIST:WRIST + 1, :]) / size.clamp(min=1e-4)[..., None, None]
+        shapes.append(torch.where(found, shape, 0).flatten(-2))
+    return torch.cat(shapes, dim=-1)
+
+
+def prepare_frames(x, body_norm=False, hand_norm=False):
+    """The frames as the model reads them, before standardizing: placed
+    relative to the body if body_norm, with hand_shapes appended (126 more
+    values per frame) if hand_norm."""
+    if body_norm:
+        x = normalize_to_body(x)
+    if hand_norm:
+        x = torch.cat([x, hand_shapes(x)], dim=-1)
+    return x
+
+
 class SignLSTM(nn.Module):
     """Three stacked LSTMs (default 256 -> 256 -> 256), then hidden Dense layers
     (default one of 256) -> one output per action.
@@ -187,25 +231,34 @@ class SignLSTM(nn.Module):
     body_norm=True first places each video relative to the signer's body
     (normalize_to_body), before standardizing. It has no weights; it is
     saved with the model so predictions get the same treatment.
+
+    hand_norm=True adds each hand's shape apart from its position
+    (hand_shapes) as 126 more inputs per frame, after the columns chosen
+    by feature_index. Also saved with the model.
     """
     def __init__(self, n_features, n_classes, lstm_sizes=LSTM_SIZES, dense_sizes=DENSE_SIZES,
-                 feature_index=None, lstm_dropout=0.0, bidirectional=False, body_norm=False):
+                 feature_index=None, lstm_dropout=0.0, bidirectional=False, body_norm=False, hand_norm=False):
         super().__init__()
         self.body_norm = body_norm
+        self.hand_norm = hand_norm
+        # Values per frame after prepare_frames
+        n_prepared = n_features + (HAND_SHAPE_VALUES if hand_norm else 0)
         self.lstm_sizes = tuple(lstm_sizes)
         self.dense_sizes = tuple(dense_sizes)
         self.bidirectional = bidirectional
         directions = 2 if bidirectional else 1
         self.lstm_dropout = lstm_dropout
         self.between_lstms = nn.Dropout(lstm_dropout)
-        self.register_buffer('feature_mean', torch.zeros(n_features))
-        self.register_buffer('feature_std', torch.ones(n_features))
+        self.register_buffer('feature_mean', torch.zeros(n_prepared))
+        self.register_buffer('feature_std', torch.ones(n_prepared))
         if feature_index is None:
             self.feature_index = None
-            n_inputs = n_features
+            n_inputs = n_prepared
         else:
-            self.register_buffer('feature_index', torch.as_tensor(feature_index, dtype=torch.long))
-            n_inputs = len(feature_index)
+            # The chosen frame columns, then every hand shape value
+            index = list(feature_index) + list(range(n_features, n_prepared))
+            self.register_buffer('feature_index', torch.as_tensor(index, dtype=torch.long))
+            n_inputs = len(index)
         l1, l2, l3 = self.lstm_sizes
         self.lstm1 = nn.LSTM(n_inputs, l1, batch_first=True, bidirectional=bidirectional)
         self.lstm2 = nn.LSTM(l1 * directions, l2, batch_first=True, bidirectional=bidirectional)
@@ -221,8 +274,7 @@ class SignLSTM(nn.Module):
         self.head = nn.Sequential(*layers)
 
     def forward(self, x, lengths):
-        if self.body_norm:
-            x = normalize_to_body(x)
+        x = prepare_frames(x, self.body_norm, self.hand_norm)
         x = (x - self.feature_mean) / self.feature_std
         if self.feature_index is not None:
             x = x.index_select(-1, self.feature_index)
@@ -268,7 +320,8 @@ def load_trained_model(model_path=None):
                      # Models saved before bidirectional existed read forward only
                      bidirectional=checkpoint.get('bidirectional', False),
                      # Models saved before body normalization existed use image positions
-                     body_norm=checkpoint.get('body_norm', False)).to(DEVICE)
+                     body_norm=checkpoint.get('body_norm', False),
+                     hand_norm=checkpoint.get('hand_norm', False)).to(DEVICE)
     model.load_state_dict(checkpoint['model_state'])
     model.eval()
     print(f'Loaded {model_path}')

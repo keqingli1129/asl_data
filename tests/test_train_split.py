@@ -104,3 +104,11 @@ def test_feature_stats_of_body_normalized_records(tmp_path):
     mean, std = feature_stats(paths, body_norm=True)
     assert raw_std[44] > 0.05  # left shoulder x differs between the two signers
     assert mean[44] == pytest.approx(-0.5, abs=1e-5) and std[44] < 1e-4  # same after normalizing
+
+
+def test_feature_stats_with_hand_norm_cover_the_hand_shapes(tmp_path):
+    path = tmp_path / '0.npy'
+    np.save(path, np.random.default_rng(0).uniform(0.2, 0.8, size=(20, 1662)).astype('float32'))
+    mean, std = feature_stats([str(path)], body_norm=True, hand_norm=True)
+    assert len(mean) == len(std) == 1662 + 126
+    assert np.allclose(mean[1662:1665], 0) and np.allclose(mean[1662 + 63:1662 + 66], 0)  # wrists at the origin

@@ -10,6 +10,7 @@ from asl_data.utils.mediapipe_utils import (
     FEATURE_SETS,
     LEFT_HAND_START,
     N_KEYPOINT_VALUES,
+    RIGHT_HAND_START,
     extract_keypoints,
     feature_indices,
 )
@@ -244,3 +245,79 @@ def test_checkpoint_round_trip_keeps_body_normalization(tmp_path):
     assert load_trained_model(tmp_path / 'norm.pt')[0].body_norm
     save_checkpoint(tmp_path / 'old.pt', SignLSTM(N_KEYPOINT_VALUES, 3, **SMALL), {})
     assert not load_trained_model(tmp_path / 'old.pt')[0].body_norm
+
+
+def hand_record(n_frames=6, seed=0):
+    """Random frames whose right hand has its wrist (0) at (0.6, 0.5, 0) and
+    middle finger knuckle (9) 0.1 above it, so the hand size is 0.1. Left hand undetected."""
+    frames = body_record(n_frames, seed)
+    hand = frames[:, RIGHT_HAND_START:].reshape(n_frames, 21, 3)
+    hand[:, 0] = (0.6, 0.5, 0.0)
+    hand[:, 9] = (0.6, 0.4, 0.0)
+    return frames
+
+
+def shapes(frames):
+    from asl_data.sign_detect import hand_shapes
+    return hand_shapes(torch.as_tensor(frames)[None])[0].numpy()
+
+
+def test_hand_shapes_measure_each_hand_from_its_wrist_in_hand_sizes():
+    frames = hand_record()
+    out = shapes(frames)
+    assert out.shape == (6, 2 * 21 * 3)
+    left, right = out[:, :63].reshape(6, 21, 3), out[:, 63:].reshape(6, 21, 3)
+    assert not left.any()  # undetected hand stays zero
+    assert np.allclose(right[:, 0], 0)  # wrist at the origin
+    assert np.allclose(right[:, 9], (0, -1, 0))  # knuckle one hand size above it
+    tip = frames[:, RIGHT_HAND_START + 8 * 3:RIGHT_HAND_START + 9 * 3]  # index fingertip
+    assert np.allclose(right[:, 8], (tip - (0.6, 0.5, 0.0)) / 0.1, atol=1e-5)
+
+
+def test_hand_shapes_ignore_where_the_hand_is_and_how_big_it_is():
+    frames = hand_record()
+    moved = frames.copy()
+    hand = moved[:, RIGHT_HAND_START:].reshape(6, 21, 3)
+    hand[:] = (hand - hand[:, :1]) * 1.7 + (0.2, 0.3, 0.05)  # bigger hand, elsewhere
+    assert np.allclose(shapes(moved), shapes(frames), atol=1e-5)
+
+
+def test_hand_norm_model_adds_the_hand_shapes_to_its_inputs():
+    columns = feature_indices('hands_pose')
+    model = SignLSTM(N_KEYPOINT_VALUES, 3, feature_index=columns, hand_norm=True, **SMALL)
+    assert model.lstm1.input_size == len(columns) + 126
+    assert len(model.feature_mean) == N_KEYPOINT_VALUES + 126
+    every = SignLSTM(N_KEYPOINT_VALUES, 3, hand_norm=True, **SMALL)
+    assert every.lstm1.input_size == N_KEYPOINT_VALUES + 126
+
+
+def test_hand_norm_model_sees_a_change_of_hand_shape_alone():
+    """Moving only the shape columns' source (one finger) must change the
+    prediction even when the absolute hand columns are not used."""
+    torch.manual_seed(0)
+    pose_only = [i for i in feature_indices('hands_pose') if i < FACE_START]
+    model = SignLSTM(N_KEYPOINT_VALUES, 3, feature_index=pose_only, hand_norm=True, **SMALL).to(DEVICE).eval()
+    frames = hand_record()
+    bent = frames.copy()
+    bent[:, RIGHT_HAND_START + 8 * 3] += 0.05  # index fingertip moves
+
+    def run(f):
+        x, lengths = make_batch([f])
+        with torch.no_grad():
+            return model(x.to(DEVICE), lengths)
+
+    assert not torch.allclose(run(frames), run(bent))
+
+
+def test_checkpoint_round_trip_keeps_hand_norm(tmp_path):
+    torch.manual_seed(0)
+    columns = feature_indices('hands_pose')
+    model = SignLSTM(N_KEYPOINT_VALUES, 3, feature_index=columns, hand_norm=True, **SMALL).to(DEVICE).eval()
+    save_checkpoint(tmp_path / 'hand.pt', model, {'feature_index': columns, 'hand_norm': True})
+    loaded, _ = load_trained_model(tmp_path / 'hand.pt')
+    assert loaded.hand_norm
+    x, lengths = make_batch([hand_record()])
+    with torch.no_grad():
+        assert torch.allclose(model(x.to(DEVICE), lengths), loaded(x.to(DEVICE), lengths))
+    save_checkpoint(tmp_path / 'old.pt', SignLSTM(N_KEYPOINT_VALUES, 3, **SMALL), {})
+    assert not load_trained_model(tmp_path / 'old.pt')[0].hand_norm
