@@ -136,3 +136,25 @@ def test_checkpoint_round_trip_keeps_bidirectional(tmp_path):
     x, lengths = make_batch([np.random.default_rng(2).standard_normal((9, N_KEYPOINT_VALUES)).astype('float32')])
     with torch.no_grad():
         assert torch.allclose(model(x.to(DEVICE), lengths), loaded(x.to(DEVICE), lengths))
+
+
+def test_live_detection_sees_the_camera_frame_unflipped():
+    """MediaPipe (and so the model) must get the frame as filmed, like the
+    training videos; only the image shown on screen is mirrored."""
+    from asl_data.sign_detect import detect_for_display
+
+    seen = []
+
+    class FakeHolistic:
+        def process(self, rgb):
+            seen.append(rgb.copy())
+            return SimpleNamespace(pose_landmarks=None, face_landmarks=None,
+                                   left_hand_landmarks=None, right_hand_landmarks=None)
+
+    frame = np.zeros((4, 6, 3), dtype=np.uint8)
+    frame[:, 0] = (255, 0, 0)  # blue (BGR) left column
+    shown, results = detect_for_display(frame, FakeHolistic())
+    assert (seen[0][:, 0] == (0, 0, 255)).all()  # same left column, in RGB: not flipped
+    assert (shown[:, -1] == (255, 0, 0)).all() and not shown[:, 0].any()  # display is mirrored
+    assert results.pose_landmarks is None
+    assert (frame[:, 0] == (255, 0, 0)).all()  # the camera frame itself is untouched

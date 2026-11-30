@@ -218,6 +218,17 @@ def load_trained_model(model_path=None):
     print(f'Loaded {model_path}')
     return model, np.array(checkpoint['actions'])
 
+def detect_for_display(frame, holistic):
+    """Run MediaPipe on a camera frame as filmed, then mirror only the image
+    shown on screen. Returns (display image with landmarks, results).
+
+    The training videos are not mirrored, so the model must get unmirrored
+    keypoints: from a mirrored frame a right-handed signer looks left-handed.
+    The display is mirrored so the preview moves like a mirror."""
+    image, results = mpfs.mediapipe_detection(frame, holistic)
+    mpfs.draw_styled_landmarks(image, results)
+    return cv2.flip(image, 1), results
+
 def Real_Time():
     print('ReaL time detecting---------------------------')
     # 1. New detection variables
@@ -235,14 +246,10 @@ def Real_Time():
             for num in range(30):
                 # Read feed
                 ret, frame = cap.read()
-                corrected_frame = cv2.flip(frame, 1)
-                
+
                 if ret:
-                    # Make detections
-                    image, results = mpfs.mediapipe_detection(corrected_frame, holistic)
-                            
-                    # Draw landmarks
-                    mpfs.draw_styled_landmarks(image, results)
+                    # Detect on the frame as filmed; only the preview is mirrored
+                    image, results = detect_for_display(frame, holistic)
                     if num == 0: 
                             cv2.putText(image, 'Start Signing', (120,200), 
                                     cv2.FONT_HERSHEY_SIMPLEX, 1, (0,255, 0), 4, cv2.LINE_AA)
