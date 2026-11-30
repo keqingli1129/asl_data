@@ -123,3 +123,16 @@ def test_checkpoint_without_feature_index_uses_every_column(tmp_path):
     loaded, _ = load_trained_model(tmp_path / 'old.pt')
     assert loaded.feature_index is None
     assert loaded.lstm1.input_size == N_KEYPOINT_VALUES
+    assert not loaded.bidirectional
+
+
+def test_checkpoint_round_trip_keeps_bidirectional(tmp_path):
+    torch.manual_seed(0)
+    model = SignLSTM(N_KEYPOINT_VALUES, 3, bidirectional=True, **SMALL).to(DEVICE).eval()
+    save_checkpoint(tmp_path / 'bi.pt', model, {'bidirectional': True})
+
+    loaded, _ = load_trained_model(tmp_path / 'bi.pt')
+    assert loaded.bidirectional
+    x, lengths = make_batch([np.random.default_rng(2).standard_normal((9, N_KEYPOINT_VALUES)).astype('float32')])
+    with torch.no_grad():
+        assert torch.allclose(model(x.to(DEVICE), lengths), loaded(x.to(DEVICE), lengths))
