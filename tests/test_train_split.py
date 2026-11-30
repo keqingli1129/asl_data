@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from asl_data.train_split import load_split_files
+from asl_data.train_split import final_report, load_split_files, split_signers
 
 
 def write_csv(path, header, rows):
@@ -24,7 +24,7 @@ def split_fixture(tmp_path):
     header = ['Participant ID', 'Video file', 'Gloss', 'ASL-LEX Code']
     splits = tmp_path / 'splits'
     splits.mkdir()
-    write_csv(splits / 'train.csv', header, [['P1', '11-APPLE.mp4', 'APPLE', 'x'], ['P1', '44-NOT MIND.mp4', 'NOTMIND', 'x']])
+    write_csv(splits / 'train.csv', header, [['P1', '11-APPLE.mp4', 'APPLE', 'x'], ['P4', '44-NOT MIND.mp4', 'NOTMIND', 'x']])
     write_csv(splits / 'val.csv', header, [['P2', '22-APPLE.mp4', 'APPLE', 'x']])
     write_csv(splits / 'test.csv', header, [['P3', '55-NOT MIND.mp4', 'NOTMIND', 'x'], ['P3', '33-APPLE 2.mp4', 'APPLE', 'x']])
     return data, splits, tmp_path / 'rename_log.csv'
@@ -59,3 +59,26 @@ def test_load_split_files_rejects_unknown_words(tmp_path):
     data, splits, log = split_fixture(tmp_path)
     with pytest.raises(SystemExit, match='not in actions'):
         load_split_files(splits, log, data, ['APPLE'])
+
+
+def test_split_signers_counts_people_per_split(tmp_path):
+    _, splits, _ = split_fixture(tmp_path)
+    assert split_signers(splits) == {'train': 2, 'val': 1, 'test': 1}
+
+
+def test_final_report_with_a_signer_split_says_which_number_is_for_what():
+    report = final_report(0.52, 85, 10304, 'best.pt', test=(0.48, 2.9, 32941),
+                          signers={'train': 35, 'val': 6, 'test': 11})
+    lines = report.splitlines()
+    assert lines[0] == 'Validation accuracy: 0.5200 at epoch 85 (10304 records, 6 signers)'
+    assert 'Compare runs and choose settings by THIS number' in lines[1]
+    assert lines[2].startswith('Test accuracy:       0.4800 (32941 records, 11 signers never used for any choice)')
+    assert 'Report this number' in lines[3] and 'Do not pick runs by it' in lines[3]
+    assert lines[-1] == 'Saved in best.pt'
+
+
+def test_final_report_with_the_random_split_warns_it_is_optimistic():
+    report = final_report(0.7882, 105, 4170, 'best.pt')
+    assert report.splitlines()[0] == 'Best test accuracy: 0.7882 at epoch 105 (4170 records)'
+    assert 'optimistic' in report and 'same signers as training' in report and 'SPLIT_DIR' in report
+    assert report.splitlines()[-1] == 'Saved in best.pt'
