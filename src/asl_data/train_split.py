@@ -1,0 +1,491 @@
+"""Train the sign LSTM on the keypoint records in DATA_PATH, streaming them from disk.
+
+Each DATA_PATH/WORD/n.npy record is loaded only when its batch is needed, so
+the dataset can be far larger than RAM. The model and checkpoint format are the
+same as before (see sign_detect.SignLSTM / load_trained_model).
+
+Settings (.env):
+    DATA_PATH    folder written by asl-collect / CollectData
+    BATCH_SIZE   records per training batch (default 32)
+    LEARNING_RATE  Adam learning rate (default 0.001; raise it with larger batches)
+    EPOCHS       maximum number of epochs (default 4000; --epochs overrides it)
+    MIXED_PRECISION  0 turns off float16 training on the GPU (default on)
+    EARLY_STOP_PATIENCE  stop after this many epochs without a better test
+                 accuracy (default 15)
+    FEATURES     which keypoints the model uses (default hands_pose_face):
+                   all              every value: pose, full face mesh, hands (1662)
+                   hands_pose_face  hands, upper-body pose, lips, eyes,
+                                    eyebrows and nose (566)
+                   hands_pose_lips  hands, upper-body pose and lips (338)
+                   hands_pose       hands and upper-body pose only (218)
+    AUGMENT      0 turns off random changes to training records (default on:
+                 small rotation, scale, shift and speed change per video,
+                 see asl_data.augment)
+    MIRROR       0 stops turning half the training records into their
+                 left-handed (mirrored) version (default on; needs AUGMENT)
+    LABEL_SMOOTHING  share of the training target spread over the other
+                 words, 0 to turn off (default 0.1). Stops the model from
+                 pushing its answers to 100% sure, which it overfits by.
+    WEIGHT_DECAY  how strongly AdamW pulls the weights toward zero each step,
+                 0 to turn off (default 0.01). Keeps any single weight from
+                 growing large enough to memorize one video.
+    LSTM_DROPOUT  share of each LSTM's outputs randomly zeroed before the next
+                 LSTM during training, 0 to turn off (default 0.2). The next
+                 layer cannot rely on any single value, so it learns
+                 several ways to recognize each sign.
+    LSTM_SIZES   units in each of the three LSTM layers, comma separated
+                 (default 256,256,256). Wider layers can learn more detail
+                 but take more GPU time per epoch. Saved with the model.
+    BIDIRECTIONAL  1 makes each LSTM read every video both forward and
+                 backward (default 0: forward only). Saved with the model.
+
+Test accuracy is measured every epoch. The saved model is the epoch with the
+best test accuracy, and the learning rate drops when test accuracy stalls.
+
+Batches group records of similar length (LengthBucketSampler) so they hold
+little padding, which keeps large batches small in memory and fast.
+
+Usage:
+    asl-train-split
+    asl-train-split --epochs 50 --workers 8
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import random
+from pathlib import Path
+
+import numpy as np
+import torch
+from dotenv import load_dotenv
+from sklearn.model_selection import train_test_split
+from torch import nn
+from torch.utils.data import DataLoader, Dataset, Sampler
+from torch.utils.tensorboard import SummaryWriter
+
+from asl_data.augment import MIRROR_PROBABILITY
+from asl_data.augment import augment as augment_record
+from asl_data.sign_detect import (
+    DEVICE,
+    LSTM_SIZES,
+    SignLSTM,
+    get_timestamp,
+    load_actions,
+    make_batch,
+)
+from asl_data.utils.mediapipe_utils import (
+    FEATURE_SETS,
+    N_KEYPOINT_VALUES,
+    feature_indices,
+)
+
+DEFAULT_BATCH_SIZE = 32
+DEFAULT_EPOCHS = 4000
+DEFAULT_LEARNING_RATE = 0.001
+DEFAULT_EARLY_STOP_PATIENCE = 15
+DEFAULT_FEATURES = 'hands_pose_face'
+DEFAULT_LABEL_SMOOTHING = 0.1
+DEFAULT_WEIGHT_DECAY = 0.01
+DEFAULT_LSTM_DROPOUT = 0.2
+# Videos used to estimate the per-feature mean/std. A few thousand videos
+# (hundreds of thousands of frames) give the same values as the full set.
+NORM_SAMPLE_VIDEOS = 5000
+
+
+def list_records(data_path, actions):
+    """Return ([path, ...], [label, ...]) for every DATA_PATH/WORD/n.npy record."""
+    label_map = {label: num for num, label in enumerate(actions)}
+    paths, labels = [], []
+    for action in actions:
+        action_dir = Path(data_path) / action
+        if not action_dir.is_dir():
+            print(f'  warning: no collected data for {action}')
+            continue
+        for p in sorted(action_dir.glob('*.npy'), key=lambda p: int(p.stem) if p.stem.isdigit() else -1):
+            if p.stem.isdigit():  # skip leftover *.tmp.npy files
+                paths.append(str(p))
+                labels.append(label_map[action])
+    return paths, labels
+
+
+def split_records(paths, labels, test_size=0.05, seed=0):
+    """Stratified train/test split. Words with a single record go to train only
+    (a stratified split needs at least two records per word)."""
+    counts = np.bincount(labels)
+    single = [i for i, y in enumerate(labels) if counts[y] < 2]
+    multi = [i for i, y in enumerate(labels) if counts[y] >= 2]
+    train_idx, test_idx = train_test_split(
+        multi, test_size=test_size, stratify=[labels[i] for i in multi], random_state=seed)
+    train_idx = train_idx + single
+    return ([paths[i] for i in train_idx], [labels[i] for i in train_idx],
+            [paths[i] for i in test_idx], [labels[i] for i in test_idx])
+
+
+def record_lengths(paths):
+    """Frame count of each record, read from the .npy headers only (not the data)."""
+    return [np.load(p, mmap_mode='r').shape[0] for p in paths]
+
+
+class LengthBucketSampler(Sampler):
+    """Yields batches of record indices whose frame counts are close together.
+
+    A batch is padded to its longest record, so mixing a 20-frame and a
+    450-frame video wastes most of the batch on padding. With shuffle=True,
+    each epoch shuffles the records, splits them into pools of pool_batches
+    batches, sorts each pool by length and cuts it into batches, then shuffles
+    the batch order: batches change every epoch but hold similar lengths.
+    With shuffle=False the batches are fixed and sorted by length (evaluation).
+    """
+
+    def __init__(self, lengths, batch_size, shuffle=True, pool_batches=50, seed=0):
+        self.lengths = list(lengths)
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.pool_size = batch_size * pool_batches
+        self.seed = seed
+        self.epoch = 0
+
+    def __len__(self):
+        # Pools are whole multiples of batch_size, so only the last batch is short
+        return (len(self.lengths) + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self):
+        indices = list(range(len(self.lengths)))
+        by_length = self.lengths.__getitem__
+        if self.shuffle:
+            rng = random.Random(self.seed + self.epoch)
+            self.epoch += 1
+            rng.shuffle(indices)
+            pools = [sorted(indices[i:i + self.pool_size], key=by_length)
+                     for i in range(0, len(indices), self.pool_size)]
+        else:
+            pools = [sorted(indices, key=by_length)]
+        batches = [pool[i:i + self.batch_size]
+                   for pool in pools for i in range(0, len(pool), self.batch_size)]
+        if self.shuffle:
+            rng.shuffle(batches)
+        return iter(batches)
+
+
+class KeypointDataset(Dataset):
+    """Loads one (frames, 1662) record from disk per item. With augment=True
+    each load returns a randomly changed copy (see asl_data.augment), mirrored
+    with probability mirror_prob."""
+
+    def __init__(self, paths, labels, augment=False, mirror_prob=MIRROR_PROBABILITY):
+        self.paths = paths
+        self.labels = labels
+        self.augment = augment
+        self.mirror_prob = mirror_prob
+
+    def __len__(self):
+        return len(self.paths)
+
+    def __getitem__(self, i):
+        frames = np.load(self.paths[i])
+        if self.augment:
+            # Seed from torch's generator: DataLoader seeds it differently in
+            # every worker process, so workers never repeat each other's changes
+            rng = np.random.default_rng(int(torch.randint(0, 2**62, ())))
+            frames = augment_record(frames, rng, mirror_prob=self.mirror_prob)
+        return frames, self.labels[i]
+
+
+def collate(items):
+    """Pad a batch of records to its longest one (the model skips the padding)."""
+    sequences, labels = zip(*items)
+    x, lengths = make_batch(sequences)
+    return x, lengths, torch.tensor(labels)
+
+
+def feature_stats(paths, max_videos=NORM_SAMPLE_VIDEOS, seed=0):
+    """Per-feature mean and std over the frames of up to max_videos records,
+    accumulated in float64 so it never holds more than one record in memory."""
+    sample = paths if len(paths) <= max_videos else random.Random(seed).sample(paths, max_videos)
+    total = total_sq = None
+    n = 0
+    for p in sample:
+        frames = np.load(p).astype(np.float64)
+        if total is None:
+            total = np.zeros(frames.shape[1])
+            total_sq = np.zeros(frames.shape[1])
+        total += frames.sum(axis=0)
+        total_sq += (frames ** 2).sum(axis=0)
+        n += len(frames)
+    mean = total / n
+    std = np.sqrt(np.maximum(total_sq / n - mean ** 2, 0.0))
+    return mean.astype(np.float32), (std + 1e-6).astype(np.float32)
+
+
+def autocast(use_amp):
+    """Mixed precision: on the GPU, run the LSTM and Linear layers in float16
+    (Tensor Cores); losses and normalization stay in float32."""
+    return torch.autocast(DEVICE.type, dtype=torch.float16, enabled=use_amp)
+
+
+def train_epoch(model, loader, optimizer, loss_fn, scaler, use_amp=False):
+    """One pass over loader. Returns (mean loss, accuracy).
+
+    The running totals stay on the GPU and are read once at the end: calling
+    .item() every batch would make the CPU wait for the GPU at every step.
+    """
+    model.train()
+    total_loss = torch.zeros((), device=DEVICE)
+    correct = torch.zeros((), dtype=torch.long, device=DEVICE)
+    count = 0
+    for x, lengths, y in loader:
+        x = x.to(DEVICE, non_blocking=True)
+        y = y.to(DEVICE, non_blocking=True)
+        with autocast(use_amp):
+            logits = model(x, lengths)
+            loss = loss_fn(logits, y)
+        optimizer.zero_grad(set_to_none=True)
+        # The scaler keeps small float16 gradients from rounding to zero
+        scaler.scale(loss).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        total_loss += loss.detach() * len(y)
+        correct += (logits.argmax(dim=1) == y).sum()
+        count += len(y)
+    return total_loss.item() / count, correct.item() / count
+
+
+def evaluate(model, loader, use_amp=False):
+    """(mean loss, accuracy) of model over every batch of loader."""
+    model.eval()
+    total_loss = torch.zeros((), device=DEVICE)
+    correct = torch.zeros((), dtype=torch.long, device=DEVICE)
+    total = 0
+    with torch.no_grad(), autocast(use_amp):
+        for x, lengths, y in loader:
+            y = y.to(DEVICE, non_blocking=True)
+            logits = model(x.to(DEVICE, non_blocking=True), lengths)
+            total_loss += nn.functional.cross_entropy(logits, y, reduction='sum')
+            correct += (logits.argmax(dim=1) == y).sum()
+            total += len(y)
+    if not total:
+        return float('nan'), float('nan')
+    return total_loss.item() / total, correct.item() / total
+
+
+class EarlyStopping:
+    """Tracks the best test accuracy; stop once it has not improved for
+    `patience` epochs in a row."""
+
+    def __init__(self, patience):
+        self.patience = patience
+        self.best = float('-inf')
+        self.best_epoch = 0
+        self.bad_epochs = 0
+
+    def update(self, accuracy, epoch):
+        """Record this epoch's accuracy. Returns True when it is a new best."""
+        if accuracy > self.best:
+            self.best, self.best_epoch, self.bad_epochs = accuracy, epoch, 0
+            return True
+        self.bad_epochs += 1
+        return False
+
+    @property
+    def should_stop(self):
+        return self.bad_epochs >= self.patience
+
+
+def positive_int_from_env(name, default):
+    """Read a whole number >= 1 from the environment (.env), or return default."""
+    value = os.getenv(name, str(default))
+    try:
+        number = int(value)
+    except ValueError:
+        raise SystemExit(f'{name} must be a whole number, got {value!r}') from None
+    if number < 1:
+        raise SystemExit(f'{name} must be at least 1, got {number}')
+    return number
+
+
+def positive_float_from_env(name, default):
+    """Read a number > 0 from the environment (.env), or return default."""
+    value = os.getenv(name, str(default))
+    try:
+        number = float(value)
+    except ValueError:
+        raise SystemExit(f'{name} must be a number, got {value!r}') from None
+    if not number > 0:
+        raise SystemExit(f'{name} must be greater than 0, got {number}')
+    return number
+
+
+def fraction_from_env(name, default):
+    """Read a number from 0 up to (not including) 1 from the environment (.env), or return default."""
+    value = os.getenv(name, str(default))
+    try:
+        number = float(value)
+    except ValueError:
+        raise SystemExit(f'{name} must be a number, got {value!r}') from None
+    if not 0 <= number < 1:
+        raise SystemExit(f'{name} must be at least 0 and less than 1, got {number}')
+    return number
+
+
+def make_optimizer(model, learning_rate, weight_decay):
+    """AdamW with weight decay on the weight matrices only. Biases just shift
+    a layer's output, so shrinking them toward zero does not prevent
+    overfitting; they are trained without decay."""
+    params = [p for p in model.parameters() if p.requires_grad]
+    groups = [
+        {'params': [p for p in params if p.ndim >= 2], 'weight_decay': weight_decay},
+        {'params': [p for p in params if p.ndim < 2], 'weight_decay': 0.0},
+    ]
+    # fused AdamW applies the mixed-precision gradient scaling on the GPU, so
+    # the scaler does not have to wait for the GPU to check for overflow each step
+    return torch.optim.AdamW(groups, lr=learning_rate, fused=DEVICE.type == 'cuda')
+
+
+def sizes_from_env(name, default, count=3):
+    """Read count comma-separated whole numbers >= 1 from the environment (.env), or return default."""
+    value = os.getenv(name)
+    if value is None:
+        return tuple(default)
+    try:
+        sizes = tuple(int(part) for part in value.split(','))
+    except ValueError:
+        raise SystemExit(f'{name} must be {count} whole numbers separated by commas, got {value!r}') from None
+    if len(sizes) != count or min(sizes) < 1:
+        raise SystemExit(f'{name} must be {count} whole numbers of at least 1, separated by commas, got {value!r}')
+    return sizes
+
+
+def train(epochs=None, workers=None):
+    """Train a model. epochs=None reads EPOCHS from .env (default 4000)."""
+    print('Training----------------')
+    print(f'Device: {DEVICE}')
+    load_dotenv()
+    data_path = os.getenv('DATA_PATH')
+    if not data_path:
+        raise SystemExit('DATA_PATH is not set (add it to .env).')
+    batch_size = positive_int_from_env('BATCH_SIZE', DEFAULT_BATCH_SIZE)
+    learning_rate = positive_float_from_env('LEARNING_RATE', DEFAULT_LEARNING_RATE)
+    if epochs is None:
+        epochs = positive_int_from_env('EPOCHS', DEFAULT_EPOCHS)
+    patience = positive_int_from_env('EARLY_STOP_PATIENCE', DEFAULT_EARLY_STOP_PATIENCE)
+    features = os.getenv('FEATURES', DEFAULT_FEATURES)
+    if features not in FEATURE_SETS:
+        raise SystemExit(f'FEATURES must be one of {", ".join(FEATURE_SETS)}, got {features!r}')
+    workers = min(8, os.cpu_count() or 1) if workers is None else workers
+    use_amp = DEVICE.type == 'cuda' and os.getenv('MIXED_PRECISION', '1') != '0'
+    use_augment = os.getenv('AUGMENT', '1') != '0'
+    mirror_prob = MIRROR_PROBABILITY if os.getenv('MIRROR', '1') != '0' else 0.0
+    label_smoothing = fraction_from_env('LABEL_SMOOTHING', DEFAULT_LABEL_SMOOTHING)
+    weight_decay = fraction_from_env('WEIGHT_DECAY', DEFAULT_WEIGHT_DECAY)
+    lstm_dropout = fraction_from_env('LSTM_DROPOUT', DEFAULT_LSTM_DROPOUT)
+    lstm_sizes = sizes_from_env('LSTM_SIZES', LSTM_SIZES)
+    bidirectional = os.getenv('BIDIRECTIONAL', '0') != '0'
+    print(f'Data path:  {os.path.abspath(data_path)}')
+    print(f'Batch size: {batch_size}, learning rate: {learning_rate:g}, max epochs: {epochs}, '
+          f'early stop after {patience} epochs without improvement, '
+          f'data loader workers: {workers}, mixed precision: {"on" if use_amp else "off"}, '
+          f'augmentation: {f"on, mirror {mirror_prob:g}" if use_augment else "off"}, label smoothing: {label_smoothing:g}, '
+          f'weight decay: {weight_decay:g}, LSTM dropout: {lstm_dropout:g}')
+
+    actions = load_actions(data_path)
+    print(f'Actions: {len(actions)}')
+    paths, labels = list_records(data_path, actions)
+    if not paths:
+        raise SystemExit(f'No records found in {data_path}. Run asl-collect first.')
+    X_train, y_train, X_test, y_test = split_records(paths, labels)
+    print(f'{len(paths)} records: {len(X_train)} train, {len(X_test)} test')
+
+    n_features = np.load(X_train[0], mmap_mode='r').shape[1]
+    feature_index = None if features == 'all' else feature_indices(features)
+    if feature_index is not None and n_features != N_KEYPOINT_VALUES:
+        raise SystemExit(f'FEATURES={features} needs {N_KEYPOINT_VALUES}-value frames from '
+                         f'extract_keypoints, but the records have {n_features}. Use FEATURES=all.')
+    model = SignLSTM(n_features, len(actions), lstm_sizes=lstm_sizes, feature_index=feature_index,
+                     lstm_dropout=lstm_dropout, bidirectional=bidirectional).to(DEVICE)
+    n_inputs = n_features if feature_index is None else len(feature_index)
+    print(f'Features: {features} ({n_inputs} of {n_features} values per frame)')
+    print(f'Model: LSTM {list(model.lstm_sizes)}{" bidirectional" if bidirectional else ""}, Dense {list(model.dense_sizes)}, '
+          f'{sum(p.numel() for p in model.parameters()):,} parameters')
+    # Standardize inputs using training records only (test videos stay unseen)
+    mean, std = feature_stats(X_train)
+    model.feature_mean.copy_(torch.from_numpy(mean))
+    model.feature_std.copy_(torch.from_numpy(std))
+
+    # Batch records of similar length together so little of each batch is padding
+    train_lengths, test_lengths = record_lengths(X_train), record_lengths(X_test)
+    loader_args = {
+        'collate_fn': collate,
+        'num_workers': workers,
+        'pin_memory': DEVICE.type == 'cuda',
+        'persistent_workers': workers > 0,
+    }
+    # Only training records are augmented; the test set stays as recorded
+    train_loader = DataLoader(KeypointDataset(X_train, y_train, augment=use_augment, mirror_prob=mirror_prob),
+                              batch_sampler=LengthBucketSampler(train_lengths, batch_size, shuffle=True),
+                              **loader_args)
+    test_loader = DataLoader(KeypointDataset(X_test, y_test),
+                             batch_sampler=LengthBucketSampler(test_lengths, batch_size, shuffle=False),
+                             **loader_args)
+
+    optimizer = make_optimizer(model, learning_rate, weight_decay)
+    scaler = torch.amp.GradScaler(DEVICE.type, enabled=use_amp)
+    # Training loss only: test_loss stays plain cross-entropy, comparable across runs
+    loss_fn = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
+    # Lower the learning rate when test accuracy stops improving
+    reduce_lr = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.2, patience=5, min_lr=0.0001)
+    # Stop when test accuracy has not improved for this many epochs
+    early_stopping = EarlyStopping(patience)
+    model_path = f'best_model_{get_timestamp()}.pt'
+    # TensorBoard log, one folder per run. View with: uv run tensorboard --logdir Logs
+    log_dir = os.path.join('Logs', get_timestamp())
+    writer = SummaryWriter(log_dir)
+    print(f'TensorBoard log: {os.path.abspath(log_dir)}')
+
+    for epoch in range(1, epochs + 1):
+        mean_loss, accuracy = train_epoch(model, train_loader, optimizer, loss_fn, scaler, use_amp)
+        # Measure on the held-out test records every epoch: training accuracy
+        # alone can keep rising while the model only memorizes its videos
+        test_loss, test_accuracy = evaluate(model, test_loader, use_amp)
+        reduce_lr.step(test_accuracy)
+        print(f'Epoch {epoch}: loss {mean_loss:.4f}  categorical_accuracy {accuracy:.4f}  '
+              f'test_loss {test_loss:.4f}  test_accuracy {test_accuracy:.4f}  '
+              f'lr {optimizer.param_groups[0]["lr"]:g}', flush=True)
+        writer.add_scalar('loss', mean_loss, epoch)
+        writer.add_scalar('categorical_accuracy', accuracy, epoch)
+        writer.add_scalar('test_loss', test_loss, epoch)
+        writer.add_scalar('test_accuracy', test_accuracy, epoch)
+        writer.add_scalar('lr', optimizer.param_groups[0]['lr'], epoch)
+
+        # Save the model whenever test accuracy improves
+        if early_stopping.update(test_accuracy, epoch):
+            torch.save({'model_state': model.state_dict(), 'actions': [str(a) for a in actions],
+                        'n_features': n_features, 'lstm_sizes': list(model.lstm_sizes),
+                        'dense_sizes': list(model.dense_sizes), 'lstm_dropout': lstm_dropout,
+                        'bidirectional': bidirectional,
+                        'features': features, 'feature_index': feature_index,
+                        'epoch': epoch, 'test_accuracy': test_accuracy}, model_path)
+            print(f'  test_accuracy improved to {test_accuracy:.4f}, saved {model_path}')
+        if early_stopping.should_stop:
+            print(f'\nNo test_accuracy improvement for {patience} epochs, stopping.')
+            break
+    writer.close()
+
+    print('Done---------------------------')
+    print(f'Best test accuracy: {early_stopping.best:.4f} at epoch {early_stopping.best_epoch} '
+          f'({len(X_test)} records), saved in {model_path}')
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('--epochs', type=int, default=None,
+                        help=f'maximum epochs (default: EPOCHS in .env, else {DEFAULT_EPOCHS})')
+    parser.add_argument('--workers', type=int, default=None,
+                        help='processes loading records from disk (default: min(8, CPU cores))')
+    args = parser.parse_args()
+    train(epochs=args.epochs, workers=args.workers)
+
+
+if __name__ == '__main__':
+    main()

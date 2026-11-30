@@ -38,17 +38,9 @@ Settings (.env):
                  but take more GPU time per epoch. Saved with the model.
     BIDIRECTIONAL  1 makes each LSTM read every video both forward and
                  backward (default 0: forward only). Saved with the model.
-    SPLIT_DIR    folder with ASL Citizen's train.csv, val.csv and test.csv,
-                 which split the videos by signer (see load_split_files).
-                 Unset: a random 95% / 5% train / test split of all records.
-    RENAME_LOG   rename.py's log linking the CSVs' original video names to
-                 the records (default: VIDEO_PATH/rename_log.csv)
 
-The held-out records are scored every epoch: the test set with the random
-split, the validation set with SPLIT_DIR. The saved model is the epoch with
-the best held-out accuracy, and the learning rate drops when it stalls. With
-SPLIT_DIR the test set (signers never used for any choice) is scored once,
-at the end, with the saved model.
+Test accuracy is measured every epoch. The saved model is the epoch with the
+best test accuracy, and the learning rate drops when test accuracy stalls.
 
 Batches group records of similar length (LengthBucketSampler) so they hold
 little padding, which keeps large batches small in memory and fast.
@@ -61,7 +53,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import csv
 import os
 import random
 from pathlib import Path
@@ -130,88 +121,6 @@ def split_records(paths, labels, test_size=0.05, seed=0):
     train_idx = train_idx + single
     return ([paths[i] for i in train_idx], [labels[i] for i in train_idx],
             [paths[i] for i in test_idx], [labels[i] for i in test_idx])
-
-
-SPLITS = ('train', 'val', 'test')
-
-
-def load_split_files(split_dir, rename_log, data_path, actions):
-    """Records and labels of each split listed in split_dir/{train,val,test}.csv.
-
-    The CSVs (ASL Citizen's) name the original videos ("<id>-<WORD>.mp4") in
-    their "Video file" column. rename.py's log maps each to its new name
-    WORD_n.mp4, whose keypoints asl-collect saved as data_path/WORD/n.npy.
-    Returns {split: ([path, ...], [label, ...])}, in CSV order. Stops if any
-    video cannot be matched to a record, so a split is never silently smaller.
-    """
-    with open(rename_log, encoding='utf-8', newline='') as f:
-        new_names = {row['old_name']: row['new_name'] for row in csv.DictReader(f)}
-    label_map = {str(action): num for num, action in enumerate(actions)}
-    result = {}
-    for split in SPLITS:
-        csv_path = Path(split_dir) / f'{split}.csv'
-        with open(csv_path, encoding='utf-8', newline='') as f:
-            videos = [row['Video file'] for row in csv.DictReader(f)]
-        unlogged = [v for v in videos if v not in new_names]
-        if unlogged:
-            raise SystemExit(f'{len(unlogged)} videos in {csv_path} are not in the rename log '
-                             f'{rename_log}, e.g. {unlogged[:3]}')
-        paths, labels, missing, unknown = [], [], [], []
-        for video in videos:
-            word, n = Path(new_names[video]).stem.rsplit('_', 1)
-            if word not in label_map:
-                unknown.append(word)
-                continue
-            path = Path(data_path) / word / f'{n}.npy'
-            if not path.exists():
-                missing.append(str(path))
-                continue
-            paths.append(str(path))
-            labels.append(label_map[word])
-        if unknown:
-            raise SystemExit(f'{len(unknown)} videos in {csv_path} are of words not in actions.txt, '
-                             f'e.g. {sorted(set(unknown))[:3]}')
-        if missing:
-            raise SystemExit(f'{len(missing)} videos in {csv_path} have no record, e.g. {missing[:3]}. '
-                             f'Run asl-collect first.')
-        result[split] = (paths, labels)
-    return result
-
-
-def split_signers(split_dir):
-    """Number of different signers ("Participant ID") in each split's CSV."""
-    counts = {}
-    for split in SPLITS:
-        with open(Path(split_dir) / f'{split}.csv', encoding='utf-8', newline='') as f:
-            counts[split] = len({row['Participant ID'] for row in csv.DictReader(f)})
-    return counts
-
-
-def final_report(best_accuracy, best_epoch, n_held, model_path, test=None, signers=None):
-    """The closing lines of a run, saying what each number may be used for.
-
-    test is (accuracy, loss, records) when the run used SPLIT_DIR, None for
-    the random split. signers is split_signers() for the SPLIT_DIR run.
-    """
-    if test is None:
-        lines = [
-            f'Best test accuracy: {best_accuracy:.4f} at epoch {best_epoch} ({n_held} records)',
-            '  -> Picked on these same records (random split, same signers as training): optimistic.',
-            '     Set SPLIT_DIR for an unbiased test score.',
-        ]
-    else:
-        test_accuracy, test_loss, n_test = test
-        signers = signers or {}
-        lines = [
-            (f'Validation accuracy: {best_accuracy:.4f} at epoch {best_epoch} '
-             f'({n_held} records, {signers.get("val", "?")} signers)'),
-            '  -> Compare runs and choose settings by THIS number.',
-            (f'Test accuracy:       {test_accuracy:.4f} ({n_test} records, {signers.get("test", "?")} signers '
-             f'never used for any choice), test_loss {test_loss:.4f}'),
-            '  -> Report this number for the run you finally choose. Do not pick runs by it.',
-        ]
-    lines.append(f'Saved in {model_path}')
-    return '\n'.join(lines)
 
 
 def record_lengths(paths):
@@ -485,19 +394,8 @@ def train(epochs=None, workers=None):
     paths, labels = list_records(data_path, actions)
     if not paths:
         raise SystemExit(f'No records found in {data_path}. Run asl-collect first.')
-    split_dir = os.getenv('SPLIT_DIR')
-    if split_dir:
-        rename_log = os.getenv('RENAME_LOG', os.path.join(os.getenv('VIDEO_PATH', 'data'), 'rename_log.csv'))
-        splits = load_split_files(split_dir, rename_log, data_path, actions)
-        (X_train, y_train), (X_held, y_held), (X_test, y_test) = (splits[s] for s in SPLITS)
-        held_name = 'val'  # picks the best epoch; the test set is only scored at the end
-        print(f'Split: {os.path.abspath(split_dir)} (by signer). {len(X_train)} train, '
-              f'{len(X_held)} val, {len(X_test)} test records')
-    else:
-        X_train, y_train, X_held, y_held = split_records(paths, labels)
-        X_test = y_test = None
-        held_name = 'test'
-        print(f'{len(paths)} records: {len(X_train)} train, {len(X_held)} test (random split)')
+    X_train, y_train, X_test, y_test = split_records(paths, labels)
+    print(f'{len(paths)} records: {len(X_train)} train, {len(X_test)} test')
 
     n_features = np.load(X_train[0], mmap_mode='r').shape[1]
     feature_index = None if features == 'all' else feature_indices(features)
@@ -510,34 +408,34 @@ def train(epochs=None, workers=None):
     print(f'Features: {features} ({n_inputs} of {n_features} values per frame)')
     print(f'Model: LSTM {list(model.lstm_sizes)}{" bidirectional" if bidirectional else ""}, Dense {list(model.dense_sizes)}, '
           f'{sum(p.numel() for p in model.parameters()):,} parameters')
-    # Standardize inputs using training records only (held-out videos stay unseen)
+    # Standardize inputs using training records only (test videos stay unseen)
     mean, std = feature_stats(X_train)
     model.feature_mean.copy_(torch.from_numpy(mean))
     model.feature_std.copy_(torch.from_numpy(std))
 
     # Batch records of similar length together so little of each batch is padding
-    train_lengths, held_lengths = record_lengths(X_train), record_lengths(X_held)
+    train_lengths, test_lengths = record_lengths(X_train), record_lengths(X_test)
     loader_args = {
         'collate_fn': collate,
         'num_workers': workers,
         'pin_memory': DEVICE.type == 'cuda',
         'persistent_workers': workers > 0,
     }
-    # Only training records are augmented; held-out records stay as recorded
+    # Only training records are augmented; the test set stays as recorded
     train_loader = DataLoader(KeypointDataset(X_train, y_train, augment=use_augment, mirror_prob=mirror_prob),
                               batch_sampler=LengthBucketSampler(train_lengths, batch_size, shuffle=True),
                               **loader_args)
-    held_loader = DataLoader(KeypointDataset(X_held, y_held),
-                             batch_sampler=LengthBucketSampler(held_lengths, batch_size, shuffle=False),
+    test_loader = DataLoader(KeypointDataset(X_test, y_test),
+                             batch_sampler=LengthBucketSampler(test_lengths, batch_size, shuffle=False),
                              **loader_args)
 
     optimizer = make_optimizer(model, learning_rate, weight_decay)
     scaler = torch.amp.GradScaler(DEVICE.type, enabled=use_amp)
-    # Training loss only: the held-out loss stays plain cross-entropy, comparable across runs
+    # Training loss only: test_loss stays plain cross-entropy, comparable across runs
     loss_fn = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
-    # Lower the learning rate when held-out accuracy stops improving
+    # Lower the learning rate when test accuracy stops improving
     reduce_lr = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='max', factor=0.2, patience=5, min_lr=0.0001)
-    # Stop when held-out accuracy has not improved for this many epochs
+    # Stop when test accuracy has not improved for this many epochs
     early_stopping = EarlyStopping(patience)
     model_path = f'best_model_{get_timestamp()}.pt'
     # TensorBoard log, one folder per run. View with: uv run tensorboard --logdir Logs
@@ -547,50 +445,36 @@ def train(epochs=None, workers=None):
 
     for epoch in range(1, epochs + 1):
         mean_loss, accuracy = train_epoch(model, train_loader, optimizer, loss_fn, scaler, use_amp)
-        # Measure on the held-out records every epoch: training accuracy
+        # Measure on the held-out test records every epoch: training accuracy
         # alone can keep rising while the model only memorizes its videos
-        held_loss, held_accuracy = evaluate(model, held_loader, use_amp)
-        reduce_lr.step(held_accuracy)
+        test_loss, test_accuracy = evaluate(model, test_loader, use_amp)
+        reduce_lr.step(test_accuracy)
         print(f'Epoch {epoch}: loss {mean_loss:.4f}  categorical_accuracy {accuracy:.4f}  '
-              f'{held_name}_loss {held_loss:.4f}  {held_name}_accuracy {held_accuracy:.4f}  '
+              f'test_loss {test_loss:.4f}  test_accuracy {test_accuracy:.4f}  '
               f'lr {optimizer.param_groups[0]["lr"]:g}', flush=True)
         writer.add_scalar('loss', mean_loss, epoch)
         writer.add_scalar('categorical_accuracy', accuracy, epoch)
-        writer.add_scalar(f'{held_name}_loss', held_loss, epoch)
-        writer.add_scalar(f'{held_name}_accuracy', held_accuracy, epoch)
+        writer.add_scalar('test_loss', test_loss, epoch)
+        writer.add_scalar('test_accuracy', test_accuracy, epoch)
         writer.add_scalar('lr', optimizer.param_groups[0]['lr'], epoch)
 
-        # Save the model whenever held-out accuracy improves
-        if early_stopping.update(held_accuracy, epoch):
+        # Save the model whenever test accuracy improves
+        if early_stopping.update(test_accuracy, epoch):
             torch.save({'model_state': model.state_dict(), 'actions': [str(a) for a in actions],
                         'n_features': n_features, 'lstm_sizes': list(model.lstm_sizes),
                         'dense_sizes': list(model.dense_sizes), 'lstm_dropout': lstm_dropout,
                         'bidirectional': bidirectional,
                         'features': features, 'feature_index': feature_index,
-                        'split': split_dir or 'random', 'epoch': epoch,
-                        f'{held_name}_accuracy': held_accuracy}, model_path)
-            print(f'  {held_name}_accuracy improved to {held_accuracy:.4f}, saved {model_path}')
+                        'epoch': epoch, 'test_accuracy': test_accuracy}, model_path)
+            print(f'  test_accuracy improved to {test_accuracy:.4f}, saved {model_path}')
         if early_stopping.should_stop:
-            print(f'\nNo {held_name}_accuracy improvement for {patience} epochs, stopping.')
+            print(f'\nNo test_accuracy improvement for {patience} epochs, stopping.')
             break
+    writer.close()
 
     print('Done---------------------------')
-    test = None
-    if X_test is not None:
-        # Score the unseen test signers once, with the saved (best) model
-        checkpoint = torch.load(model_path, map_location=DEVICE)
-        model.load_state_dict(checkpoint['model_state'])
-        test_loader = DataLoader(KeypointDataset(X_test, y_test),
-                                 batch_sampler=LengthBucketSampler(record_lengths(X_test), batch_size, shuffle=False),
-                                 **loader_args)
-        test_loss, test_accuracy = evaluate(model, test_loader, use_amp)
-        checkpoint.update(test_accuracy=test_accuracy, test_loss=test_loss)
-        torch.save(checkpoint, model_path)
-        writer.add_scalar('test_accuracy', test_accuracy, early_stopping.best_epoch)
-        test = (test_accuracy, test_loss, len(X_test))
-    writer.close()
-    print(final_report(early_stopping.best, early_stopping.best_epoch, len(X_held), model_path,
-                       test=test, signers=split_signers(split_dir) if split_dir else None))
+    print(f'Best test accuracy: {early_stopping.best:.4f} at epoch {early_stopping.best_epoch} '
+          f'({len(X_test)} records), saved in {model_path}')
 
 
 def main() -> None:
