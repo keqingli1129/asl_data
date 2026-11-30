@@ -178,6 +178,42 @@ def load_split_files(split_dir, rename_log, data_path, actions):
     return result
 
 
+def split_signers(split_dir):
+    """Number of different signers ("Participant ID") in each split's CSV."""
+    counts = {}
+    for split in SPLITS:
+        with open(Path(split_dir) / f'{split}.csv', encoding='utf-8', newline='') as f:
+            counts[split] = len({row['Participant ID'] for row in csv.DictReader(f)})
+    return counts
+
+
+def final_report(best_accuracy, best_epoch, n_held, model_path, test=None, signers=None):
+    """The closing lines of a run, saying what each number may be used for.
+
+    test is (accuracy, loss, records) when the run used SPLIT_DIR, None for
+    the random split. signers is split_signers() for the SPLIT_DIR run.
+    """
+    if test is None:
+        lines = [
+            f'Best test accuracy: {best_accuracy:.4f} at epoch {best_epoch} ({n_held} records)',
+            '  -> Picked on these same records (random split, same signers as training): optimistic.',
+            '     Set SPLIT_DIR for an unbiased test score.',
+        ]
+    else:
+        test_accuracy, test_loss, n_test = test
+        signers = signers or {}
+        lines = [
+            (f'Validation accuracy: {best_accuracy:.4f} at epoch {best_epoch} '
+             f'({n_held} records, {signers.get("val", "?")} signers)'),
+            '  -> Compare runs and choose settings by THIS number.',
+            (f'Test accuracy:       {test_accuracy:.4f} ({n_test} records, {signers.get("test", "?")} signers '
+             f'never used for any choice), test_loss {test_loss:.4f}'),
+            '  -> Report this number for the run you finally choose. Do not pick runs by it.',
+        ]
+    lines.append(f'Saved in {model_path}')
+    return '\n'.join(lines)
+
+
 def record_lengths(paths):
     """Frame count of each record, read from the .npy headers only (not the data)."""
     return [np.load(p, mmap_mode='r').shape[0] for p in paths]
@@ -539,8 +575,7 @@ def train(epochs=None, workers=None):
             break
 
     print('Done---------------------------')
-    print(f'Best {held_name} accuracy: {early_stopping.best:.4f} at epoch {early_stopping.best_epoch} '
-          f'({len(X_held)} records), saved in {model_path}')
+    test = None
     if X_test is not None:
         # Score the unseen test signers once, with the saved (best) model
         checkpoint = torch.load(model_path, map_location=DEVICE)
@@ -552,9 +587,10 @@ def train(epochs=None, workers=None):
         checkpoint.update(test_accuracy=test_accuracy, test_loss=test_loss)
         torch.save(checkpoint, model_path)
         writer.add_scalar('test_accuracy', test_accuracy, early_stopping.best_epoch)
-        print(f'Test accuracy (signers never seen in training or validation): {test_accuracy:.4f} '
-              f'({len(X_test)} records), test_loss {test_loss:.4f}')
+        test = (test_accuracy, test_loss, len(X_test))
     writer.close()
+    print(final_report(early_stopping.best, early_stopping.best_epoch, len(X_held), model_path,
+                       test=test, signers=split_signers(split_dir) if split_dir else None))
 
 
 def main() -> None:
