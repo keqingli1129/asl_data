@@ -24,7 +24,7 @@ Settings (.env):
     MIRROR       0 stops turning half the training records into their
                  left-handed (mirrored) version (default on; needs AUGMENT)
     SIGNER_AUGMENT  1 also changes each training record the ways signers
-                 differ: arm and hand proportions (up to 10%), timing
+                 differ: arm and hand proportions (up to 20%), timing
                  within the sign, and up to 10% of frames skipped
                  (default 0; needs AUGMENT). See asl_data.augment.
     LABEL_SMOOTHING  share of the training target spread over the other

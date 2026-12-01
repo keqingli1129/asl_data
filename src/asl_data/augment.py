@@ -43,9 +43,9 @@ MAX_SHIFT = 0.05  # move up to 5% of the image width / height
 SPEED_RANGE = (0.8, 1.2)  # play up to 20% slower or faster
 MIRROR_PROBABILITY = 0.5  # share of records turned into the left-handed version
 # Signer augmentation
-ARM_RANGE = (0.9, 1.1)  # upper arm and forearm each up to 10% shorter or longer
-HAND_SIZE_RANGE = (0.9, 1.1)  # hands up to 10% smaller or larger
-MAX_TIME_WARP = 0.15  # a moment of the sign comes up to 15% of the video earlier or later
+ARM_RANGE = (0.8, 1.2)  # upper arm and forearm each up to 20% shorter or longer
+HAND_SIZE_RANGE = (0.8, 1.2)  # hands up to 20% smaller or larger
+MAX_TIME_WARP = 0.25  # a moment of the sign comes up to 25% of the video earlier or later
 MAX_FRAME_DROP = 0.1  # up to 10% of the frames skipped
 
 IMAGE_CENTER = np.array([0.5, 0.5], dtype=np.float32)
