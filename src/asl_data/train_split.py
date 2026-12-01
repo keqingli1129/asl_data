@@ -53,6 +53,11 @@ Settings (.env):
                  in units of the hand's size (default 0). The same
                  handshape then gives the same numbers wherever the hand
                  is and however big it is. Saved with the model.
+    VELOCITY     1 adds, for every model input, how much it changed since
+                 the previous frame, doubling the inputs (default 0). The
+                 model then sees how fast and which way each point moves,
+                 which is much of what makes one sign differ from another.
+                 Saved with the model.
     SPLIT_DIR    folder with ASL Citizen's train.csv, val.csv and test.csv,
                  which split the videos by signer (see load_split_files).
                  Unset: a random 95% / 5% train / test split of all records.
@@ -309,17 +314,19 @@ def collate(items):
     return x, lengths, torch.tensor(labels)
 
 
-def feature_stats(paths, max_videos=NORM_SAMPLE_VIDEOS, seed=0, body_norm=False, hand_norm=False):
+def feature_stats(paths, max_videos=NORM_SAMPLE_VIDEOS, seed=0, body_norm=False, hand_norm=False,
+                  velocity=False):
     """Per-feature mean and std over the frames of up to max_videos records,
     accumulated in float64 so it never holds more than one record in memory.
-    body_norm and hand_norm take them after prepare_frames, as the model sees the frames."""
+    body_norm, hand_norm and velocity take them after prepare_frames, as the
+    model sees the frames."""
     sample = paths if len(paths) <= max_videos else random.Random(seed).sample(paths, max_videos)
     total = total_sq = None
     n = 0
     for p in sample:
         frames = np.load(p).astype(np.float32)
-        if body_norm or hand_norm:
-            frames = prepare_frames(torch.from_numpy(frames)[None], body_norm, hand_norm)[0].numpy()
+        if body_norm or hand_norm or velocity:
+            frames = prepare_frames(torch.from_numpy(frames)[None], body_norm, hand_norm, velocity)[0].numpy()
         frames = frames.astype(np.float64)
         if total is None:
             total = np.zeros(frames.shape[1])
@@ -498,6 +505,7 @@ def train(epochs=None, workers=None):
     bidirectional = os.getenv('BIDIRECTIONAL', '0') != '0'
     body_norm = os.getenv('BODY_NORM', '0') != '0'
     hand_norm = os.getenv('HAND_NORM', '0') != '0'
+    velocity = os.getenv('VELOCITY', '0') != '0'
     print(f'Data path:  {os.path.abspath(data_path)}')
     print(f'Batch size: {batch_size}, learning rate: {learning_rate:g}, max epochs: {epochs}, '
           f'early stop after {patience} epochs without improvement, '
@@ -505,7 +513,7 @@ def train(epochs=None, workers=None):
           f'augmentation: {f"on, mirror {mirror_prob:g}{", signer" if signer_augment else ""}" if use_augment else "off"}, label smoothing: {label_smoothing:g}, '
           f'weight decay: {weight_decay:g}, LSTM dropout: {lstm_dropout:g}, '
           f'body normalization: {"on" if body_norm else "off"}, '
-          f'hand shapes: {"on" if hand_norm else "off"}')
+          f'hand shapes: {"on" if hand_norm else "off"}, velocity: {"on" if velocity else "off"}')
 
     actions = load_actions(data_path)
     print(f'Actions: {len(actions)}')
@@ -536,14 +544,14 @@ def train(epochs=None, workers=None):
                          f'extract_keypoints, but the records have {n_features}.')
     model = SignLSTM(n_features, len(actions), lstm_sizes=lstm_sizes, feature_index=feature_index,
                      lstm_dropout=lstm_dropout, bidirectional=bidirectional,
-                     body_norm=body_norm, hand_norm=hand_norm).to(DEVICE)
+                     body_norm=body_norm, hand_norm=hand_norm, velocity=velocity).to(DEVICE)
     n_inputs = model.lstm1.input_size
-    print(f'Features: {features}{" + hand shapes" if hand_norm else ""} '
+    print(f'Features: {features}{" + hand shapes" if hand_norm else ""}{" + velocity" if velocity else ""} '
           f'({n_inputs} model inputs per frame from {n_features} values)')
     print(f'Model: LSTM {list(model.lstm_sizes)}{" bidirectional" if bidirectional else ""}, Dense {list(model.dense_sizes)}, '
           f'{sum(p.numel() for p in model.parameters()):,} parameters')
     # Standardize inputs using training records only (held-out videos stay unseen)
-    mean, std = feature_stats(X_train, body_norm=body_norm, hand_norm=hand_norm)
+    mean, std = feature_stats(X_train, body_norm=body_norm, hand_norm=hand_norm, velocity=velocity)
     model.feature_mean.copy_(torch.from_numpy(mean))
     model.feature_std.copy_(torch.from_numpy(std))
 
@@ -599,6 +607,7 @@ def train(epochs=None, workers=None):
                         'n_features': n_features, 'lstm_sizes': list(model.lstm_sizes),
                         'dense_sizes': list(model.dense_sizes), 'lstm_dropout': lstm_dropout,
                         'bidirectional': bidirectional, 'body_norm': body_norm, 'hand_norm': hand_norm,
+                        'velocity': velocity,
                         'features': features, 'feature_index': feature_index,
                         'split': split_dir or 'random', 'epoch': epoch,
                         f'{held_name}_accuracy': held_accuracy}, model_path)

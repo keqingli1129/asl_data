@@ -321,3 +321,58 @@ def test_checkpoint_round_trip_keeps_hand_norm(tmp_path):
         assert torch.allclose(model(x.to(DEVICE), lengths), loaded(x.to(DEVICE), lengths))
     save_checkpoint(tmp_path / 'old.pt', SignLSTM(N_KEYPOINT_VALUES, 3, **SMALL), {})
     assert not load_trained_model(tmp_path / 'old.pt')[0].hand_norm
+
+
+def test_frame_velocity_is_the_change_since_the_previous_frame():
+    from asl_data.sign_detect import frame_velocity
+    x = torch.tensor([[[0.1, 0.5], [0.3, 0.0], [0.6, 0.2], [0.6, 0.4]]])  # (1 video, 4 frames, 2 values)
+    v = frame_velocity(x)[0]
+    assert v.shape == (4, 2)
+    assert torch.allclose(v[:, 0], torch.tensor([0.0, 0.2, 0.3, 0.0]))  # first frame has no motion
+    # The second value was not detected in frame 1: no motion into or out of it
+    assert torch.allclose(v[:, 1], torch.tensor([0.0, 0.0, 0.0, 0.2]))
+
+
+def test_velocity_model_doubles_its_inputs():
+    columns = feature_indices('hands_pose')
+    model = SignLSTM(N_KEYPOINT_VALUES, 3, feature_index=columns, hand_norm=True, velocity=True, **SMALL)
+    assert model.lstm1.input_size == 2 * (len(columns) + 126)
+    assert len(model.feature_mean) == 2 * (N_KEYPOINT_VALUES + 126)
+    every = SignLSTM(N_KEYPOINT_VALUES, 3, velocity=True, **SMALL)
+    assert every.lstm1.input_size == 2 * N_KEYPOINT_VALUES
+
+
+def test_velocity_model_uses_the_motion_of_its_chosen_columns_only():
+    """Motion of a point outside FEATURES cannot change the prediction;
+    motion of a chosen one does."""
+    torch.manual_seed(0)
+    columns = feature_indices('hands_pose')
+    model = SignLSTM(N_KEYPOINT_VALUES, 3, feature_index=columns, velocity=True, **SMALL).to(DEVICE).eval()
+    frames = body_record()
+    faster = frames.copy()
+    faster[1::2, RIGHT_HAND_START] += 0.05  # right wrist jitters every other frame
+    unused = frames.copy()
+    unused[1::2, FACE_START] += 0.05  # a face point, not in hands_pose
+
+    def run(f):
+        x, lengths = make_batch([f])
+        with torch.no_grad():
+            return model(x.to(DEVICE), lengths)
+
+    assert torch.allclose(run(frames), run(unused))
+    assert not torch.allclose(run(frames), run(faster))
+
+
+def test_checkpoint_round_trip_keeps_velocity(tmp_path):
+    torch.manual_seed(0)
+    columns = feature_indices('hands_pose')
+    model = SignLSTM(N_KEYPOINT_VALUES, 3, feature_index=columns, hand_norm=True, velocity=True,
+                     **SMALL).to(DEVICE).eval()
+    save_checkpoint(tmp_path / 'v.pt', model, {'feature_index': columns, 'hand_norm': True, 'velocity': True})
+    loaded, _ = load_trained_model(tmp_path / 'v.pt')
+    assert loaded.velocity
+    x, lengths = make_batch([hand_record()])
+    with torch.no_grad():
+        assert torch.allclose(model(x.to(DEVICE), lengths), loaded(x.to(DEVICE), lengths))
+    save_checkpoint(tmp_path / 'old.pt', SignLSTM(N_KEYPOINT_VALUES, 3, **SMALL), {})
+    assert not load_trained_model(tmp_path / 'old.pt')[0].velocity

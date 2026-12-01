@@ -190,14 +190,27 @@ def hand_shapes(x):
     return torch.cat(shapes, dim=-1)
 
 
-def prepare_frames(x, body_norm=False, hand_norm=False):
+def frame_velocity(x):
+    """How much every value changed since the previous frame, for a batch of
+    frames shaped (..., frames, values). The first frame has no motion (0).
+    A value that is 0 (not detected, or padding) in either of the two frames
+    gives 0, so a hand appearing or vanishing is not read as a jump."""
+    previous = torch.cat([x[..., :1, :], x[..., :-1, :]], dim=-2)
+    both_found = (x != 0) & (previous != 0)
+    return torch.where(both_found, x - previous, 0)
+
+
+def prepare_frames(x, body_norm=False, hand_norm=False, velocity=False):
     """The frames as the model reads them, before standardizing: placed
     relative to the body if body_norm, with hand_shapes appended (126 more
-    values per frame) if hand_norm."""
+    values per frame) if hand_norm, then, if velocity, the frame_velocity of
+    all of these appended (doubling the values per frame)."""
     if body_norm:
         x = normalize_to_body(x)
     if hand_norm:
         x = torch.cat([x, hand_shapes(x)], dim=-1)
+    if velocity:
+        x = torch.cat([x, frame_velocity(x)], dim=-1)
     return x
 
 
@@ -235,14 +248,22 @@ class SignLSTM(nn.Module):
     hand_norm=True adds each hand's shape apart from its position
     (hand_shapes) as 126 more inputs per frame, after the columns chosen
     by feature_index. Also saved with the model.
+
+    velocity=True adds, for every input above, how much it changed since
+    the previous frame (frame_velocity), doubling the inputs: the model
+    gets how fast and which way each point moves directly instead of
+    working it out from positions. Also saved with the model.
     """
     def __init__(self, n_features, n_classes, lstm_sizes=LSTM_SIZES, dense_sizes=DENSE_SIZES,
-                 feature_index=None, lstm_dropout=0.0, bidirectional=False, body_norm=False, hand_norm=False):
+                 feature_index=None, lstm_dropout=0.0, bidirectional=False, body_norm=False, hand_norm=False, velocity=False):
         super().__init__()
         self.body_norm = body_norm
         self.hand_norm = hand_norm
-        # Values per frame after prepare_frames
-        n_prepared = n_features + (HAND_SHAPE_VALUES if hand_norm else 0)
+        self.velocity = velocity
+        # Values per frame after prepare_frames: positions (frame columns,
+        # then hand shapes), then their velocities if velocity
+        n_positions = n_features + (HAND_SHAPE_VALUES if hand_norm else 0)
+        n_prepared = n_positions * (2 if velocity else 1)
         self.lstm_sizes = tuple(lstm_sizes)
         self.dense_sizes = tuple(dense_sizes)
         self.bidirectional = bidirectional
@@ -255,8 +276,11 @@ class SignLSTM(nn.Module):
             self.feature_index = None
             n_inputs = n_prepared
         else:
-            # The chosen frame columns, then every hand shape value
-            index = list(feature_index) + list(range(n_features, n_prepared))
+            # The chosen frame columns, then every hand shape value, then
+            # the velocity of each of those
+            index = list(feature_index) + list(range(n_features, n_positions))
+            if velocity:
+                index += [i + n_positions for i in index]
             self.register_buffer('feature_index', torch.as_tensor(index, dtype=torch.long))
             n_inputs = len(index)
         l1, l2, l3 = self.lstm_sizes
@@ -274,7 +298,7 @@ class SignLSTM(nn.Module):
         self.head = nn.Sequential(*layers)
 
     def forward(self, x, lengths):
-        x = prepare_frames(x, self.body_norm, self.hand_norm)
+        x = prepare_frames(x, self.body_norm, self.hand_norm, self.velocity)
         x = (x - self.feature_mean) / self.feature_std
         if self.feature_index is not None:
             x = x.index_select(-1, self.feature_index)
@@ -321,7 +345,8 @@ def load_trained_model(model_path=None):
                      bidirectional=checkpoint.get('bidirectional', False),
                      # Models saved before body normalization existed use image positions
                      body_norm=checkpoint.get('body_norm', False),
-                     hand_norm=checkpoint.get('hand_norm', False)).to(DEVICE)
+                     hand_norm=checkpoint.get('hand_norm', False),
+                     velocity=checkpoint.get('velocity', False)).to(DEVICE)
     model.load_state_dict(checkpoint['model_state'])
     model.eval()
     print(f'Loaded {model_path}')

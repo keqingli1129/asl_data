@@ -112,3 +112,14 @@ def test_feature_stats_with_hand_norm_cover_the_hand_shapes(tmp_path):
     mean, std = feature_stats([str(path)], body_norm=True, hand_norm=True)
     assert len(mean) == len(std) == 1662 + 126
     assert np.allclose(mean[1662:1665], 0) and np.allclose(mean[1662 + 63:1662 + 66], 0)  # wrists at the origin
+
+
+def test_feature_stats_with_velocity_cover_the_motion(tmp_path):
+    frames = np.full((20, 1662), 0.5, dtype='float32')
+    frames[:, 0] = 0.1 + 0.01 * np.arange(20)  # nose x moves 0.01 per frame
+    path = tmp_path / '0.npy'
+    np.save(path, frames)
+    mean, _ = feature_stats([str(path)], velocity=True)
+    assert len(mean) == 2 * 1662
+    assert mean[1662] == pytest.approx(0.01 * 19 / 20, abs=1e-6)  # first frame has no motion
+    assert mean[1663] == pytest.approx(0.0, abs=1e-6)  # a still value
