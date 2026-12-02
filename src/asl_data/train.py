@@ -36,8 +36,6 @@ Settings (.env):
     LSTM_SIZES   units in each of the three LSTM layers, comma separated
                  (default 256,256,256). Wider layers can learn more detail
                  but take more GPU time per epoch. Saved with the model.
-    BIDIRECTIONAL  1 makes each LSTM read every video both forward and
-                 backward (default 0: forward only). Saved with the model.
 
 Test accuracy is measured every epoch. The saved model is the epoch with the
 best test accuracy, and the learning rate drops when test accuracy stalls.
@@ -381,7 +379,6 @@ def train(epochs=None, workers=None):
     weight_decay = fraction_from_env('WEIGHT_DECAY', DEFAULT_WEIGHT_DECAY)
     lstm_dropout = fraction_from_env('LSTM_DROPOUT', DEFAULT_LSTM_DROPOUT)
     lstm_sizes = sizes_from_env('LSTM_SIZES', LSTM_SIZES)
-    bidirectional = os.getenv('BIDIRECTIONAL', '0') != '0'
     print(f'Data path:  {os.path.abspath(data_path)}')
     print(f'Batch size: {batch_size}, learning rate: {learning_rate:g}, max epochs: {epochs}, '
           f'early stop after {patience} epochs without improvement, '
@@ -403,10 +400,10 @@ def train(epochs=None, workers=None):
         raise SystemExit(f'FEATURES={features} needs {N_KEYPOINT_VALUES}-value frames from '
                          f'extract_keypoints, but the records have {n_features}. Use FEATURES=all.')
     model = SignLSTM(n_features, len(actions), lstm_sizes=lstm_sizes, feature_index=feature_index,
-                     lstm_dropout=lstm_dropout, bidirectional=bidirectional).to(DEVICE)
+                     lstm_dropout=lstm_dropout).to(DEVICE)
     n_inputs = n_features if feature_index is None else len(feature_index)
     print(f'Features: {features} ({n_inputs} of {n_features} values per frame)')
-    print(f'Model: LSTM {list(model.lstm_sizes)}{" bidirectional" if bidirectional else ""}, Dense {list(model.dense_sizes)}, '
+    print(f'Model: LSTM {list(model.lstm_sizes)}, Dense {list(model.dense_sizes)}, '
           f'{sum(p.numel() for p in model.parameters()):,} parameters')
     # Standardize inputs using training records only (test videos stay unseen)
     mean, std = feature_stats(X_train)
@@ -463,7 +460,6 @@ def train(epochs=None, workers=None):
             torch.save({'model_state': model.state_dict(), 'actions': [str(a) for a in actions],
                         'n_features': n_features, 'lstm_sizes': list(model.lstm_sizes),
                         'dense_sizes': list(model.dense_sizes), 'lstm_dropout': lstm_dropout,
-                        'bidirectional': bidirectional,
                         'features': features, 'feature_index': feature_index,
                         'epoch': epoch, 'test_accuracy': test_accuracy}, model_path)
             print(f'  test_accuracy improved to {test_accuracy:.4f}, saved {model_path}')

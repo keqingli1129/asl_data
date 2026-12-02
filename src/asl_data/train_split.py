@@ -40,8 +40,6 @@ Settings (.env):
     LSTM_SIZES   units in each of the three LSTM layers, comma separated
                  (default 256,256,256). Wider layers can learn more detail
                  but take more GPU time per epoch. Saved with the model.
-    BIDIRECTIONAL  1 makes each LSTM read every video both forward and
-                 backward (default 0: forward only). Saved with the model.
     BODY_NORM    1 places every video relative to the signer's body: the
                  point between the shoulders becomes the center and the
                  shoulder width the unit (default 0: positions in the
@@ -527,7 +525,6 @@ def train(epochs=None, workers=None):
     weight_decay = fraction_from_env('WEIGHT_DECAY', DEFAULT_WEIGHT_DECAY)
     lstm_dropout = fraction_from_env('LSTM_DROPOUT', DEFAULT_LSTM_DROPOUT)
     lstm_sizes = sizes_from_env('LSTM_SIZES', LSTM_SIZES)
-    bidirectional = os.getenv('BIDIRECTIONAL', '0') != '0'
     body_norm = os.getenv('BODY_NORM', '0') != '0'
     hand_norm = os.getenv('HAND_NORM', '0') != '0'
     velocity = os.getenv('VELOCITY', '0') != '0'
@@ -574,12 +571,12 @@ def train(epochs=None, workers=None):
         raise SystemExit(f'BODY_NORM and HAND_NORM need {N_KEYPOINT_VALUES}-value frames from '
                          f'extract_keypoints, but the records have {n_features}.')
     model = SignLSTM(n_features, len(actions), lstm_sizes=lstm_sizes, feature_index=feature_index,
-                     lstm_dropout=lstm_dropout, bidirectional=bidirectional,
+                     lstm_dropout=lstm_dropout,
                      body_norm=body_norm, hand_norm=hand_norm, velocity=velocity).to(DEVICE)
     n_inputs = model.lstm1.input_size
     print(f'Features: {features}{" + hand shapes" if hand_norm else ""}{" + velocity" if velocity else ""} '
           f'({n_inputs} model inputs per frame from {n_features} values)')
-    print(f'Model: LSTM {list(model.lstm_sizes)}{" bidirectional" if bidirectional else ""}, Dense {list(model.dense_sizes)}, '
+    print(f'Model: LSTM {list(model.lstm_sizes)}, Dense {list(model.dense_sizes)}, '
           f'{sum(p.numel() for p in model.parameters()):,} parameters')
     # Standardize inputs using training records only (held-out videos stay unseen)
     mean, std = feature_stats(X_train, body_norm=body_norm, hand_norm=hand_norm, velocity=velocity)
@@ -637,7 +634,7 @@ def train(epochs=None, workers=None):
             torch.save({'model_state': model.state_dict(), 'actions': [str(a) for a in actions],
                         'n_features': n_features, 'lstm_sizes': list(model.lstm_sizes),
                         'dense_sizes': list(model.dense_sizes), 'lstm_dropout': lstm_dropout,
-                        'bidirectional': bidirectional, 'body_norm': body_norm, 'hand_norm': hand_norm,
+                        'body_norm': body_norm, 'hand_norm': hand_norm,
                         'velocity': velocity, 'gloss_labels': gloss_labels,
                         'features': features, 'feature_index': feature_index,
                         'split': split_dir or 'random', 'epoch': epoch,

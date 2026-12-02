@@ -235,12 +235,6 @@ class SignLSTM(nn.Module):
     (per frame) before the next LSTM, during training only. It has no weights,
     so it does not change what is saved, and has no effect on predictions.
 
-    bidirectional=True makes each LSTM read the video both forward and
-    backward. Each layer then passes both readings, side by side, to the
-    next, and the head sees the forward reading's state at the last frame
-    joined with the backward reading's state at the first frame, so the
-    start of the sign counts as much as the end.
-
     body_norm=True first places each video relative to the signer's body
     (normalize_to_body), before standardizing. It has no weights; it is
     saved with the model so predictions get the same treatment.
@@ -255,7 +249,7 @@ class SignLSTM(nn.Module):
     working it out from positions. Also saved with the model.
     """
     def __init__(self, n_features, n_classes, lstm_sizes=LSTM_SIZES, dense_sizes=DENSE_SIZES,
-                 feature_index=None, lstm_dropout=0.0, bidirectional=False, body_norm=False, hand_norm=False, velocity=False):
+                 feature_index=None, lstm_dropout=0.0, body_norm=False, hand_norm=False, velocity=False):
         super().__init__()
         self.body_norm = body_norm
         self.hand_norm = hand_norm
@@ -266,8 +260,6 @@ class SignLSTM(nn.Module):
         n_prepared = n_positions * (2 if velocity else 1)
         self.lstm_sizes = tuple(lstm_sizes)
         self.dense_sizes = tuple(dense_sizes)
-        self.bidirectional = bidirectional
-        directions = 2 if bidirectional else 1
         self.lstm_dropout = lstm_dropout
         self.between_lstms = nn.Dropout(lstm_dropout)
         self.register_buffer('feature_mean', torch.zeros(n_prepared))
@@ -284,12 +276,12 @@ class SignLSTM(nn.Module):
             self.register_buffer('feature_index', torch.as_tensor(index, dtype=torch.long))
             n_inputs = len(index)
         l1, l2, l3 = self.lstm_sizes
-        self.lstm1 = nn.LSTM(n_inputs, l1, batch_first=True, bidirectional=bidirectional)
-        self.lstm2 = nn.LSTM(l1 * directions, l2, batch_first=True, bidirectional=bidirectional)
-        self.lstm3 = nn.LSTM(l2 * directions, l3, batch_first=True, bidirectional=bidirectional)
+        self.lstm1 = nn.LSTM(n_inputs, l1, batch_first=True)
+        self.lstm2 = nn.LSTM(l1, l2, batch_first=True)
+        self.lstm3 = nn.LSTM(l2, l3, batch_first=True)
         # Each hidden Dense layer: Dropout (regularization) -> Linear -> ReLU.
         # This keeps the layer order (and saved weight names) of legacy models.
-        layers, width = [], l3 * directions
+        layers, width = [], l3
         for size in self.dense_sizes:
             layers += [nn.Dropout(0.3), nn.Linear(width, size), nn.ReLU()]
             width = size
@@ -306,9 +298,6 @@ class SignLSTM(nn.Module):
         packed, _ = self.lstm1(packed)
         packed, _ = self.lstm2(self._drop(packed))
         _, (h_n, _) = self.lstm3(self._drop(packed))
-        if self.bidirectional:
-            # Forward state at the last real frame, backward state at the first
-            return self.head(torch.cat([h_n[-2], h_n[-1]], dim=1))
         return self.head(h_n[-1])  # hidden state at each video's last real frame
 
     def _drop(self, packed):
@@ -336,13 +325,14 @@ def load_trained_model(model_path=None):
             raise SystemExit('No best_model_*.pt found. Run asl-train first.')
         model_path = saved[-1]
     checkpoint = torch.load(model_path, map_location=DEVICE)
+    if checkpoint.get('bidirectional'):
+        raise SystemExit(f'{model_path} is a bidirectional model, which is no longer supported. '
+                         f'Use a model trained after bidirectional was removed.')
     model = SignLSTM(checkpoint['n_features'], len(checkpoint['actions']),
                      lstm_sizes=checkpoint.get('lstm_sizes', LEGACY_LSTM_SIZES),
                      dense_sizes=checkpoint.get('dense_sizes', LEGACY_DENSE_SIZES),
                      # Models saved before feature sets existed use every column
                      feature_index=checkpoint.get('feature_index'),
-                     # Models saved before bidirectional existed read forward only
-                     bidirectional=checkpoint.get('bidirectional', False),
                      # Models saved before body normalization existed use image positions
                      body_norm=checkpoint.get('body_norm', False),
                      hand_norm=checkpoint.get('hand_norm', False),

@@ -214,11 +214,10 @@ def test_sizes_from_env_needs_three_positive_whole_numbers(monkeypatch, value):
         sizes_from_env('LSTM_SIZES', (256, 256, 256))
 
 
-@pytest.mark.parametrize('bidirectional', [False, True])
-def test_padding_does_not_change_a_videos_output(bidirectional):
-    """The backward direction must start at each video's last real frame, not at the padding."""
+def test_padding_does_not_change_a_videos_output():
+    """A video's output must come from its last real frame, not from the padding."""
     torch.manual_seed(0)
-    model = SignLSTM(10, 4, lstm_sizes=(8, 8, 8), dense_sizes=(8,), bidirectional=bidirectional).to(DEVICE).eval()
+    model = SignLSTM(10, 4, lstm_sizes=(8, 8, 8), dense_sizes=(8,)).to(DEVICE).eval()
     short, long = torch.randn(5, 10), torch.randn(9, 10)
     with torch.no_grad():
         alone = model(short[None].to(DEVICE), torch.tensor([5]))
@@ -226,21 +225,3 @@ def test_padding_does_not_change_a_videos_output(bidirectional):
         padded[0, :5], padded[1] = short, long
         batched = model(padded.to(DEVICE), torch.tensor([5, 9]))
     assert torch.allclose(alone[0], batched[0], atol=1e-5)
-
-
-def test_bidirectional_reads_both_directions():
-    torch.manual_seed(0)
-    model = SignLSTM(10, 4, lstm_sizes=(8, 6, 5), dense_sizes=(7,), bidirectional=True)
-    assert model.bidirectional
-    # Each layer passes forward and backward outputs side by side to the next
-    assert (model.lstm2.input_size, model.lstm3.input_size) == (16, 12)
-    assert model.head[1].in_features == 10  # last forward and backward states joined
-    assert 'lstm1.weight_ih_l0_reverse' in model.state_dict()
-    x, lengths = torch.randn(3, 6, 10), torch.tensor([6, 4, 2])
-    assert model.eval()(x, lengths).shape == (3, 4)
-
-
-def test_one_direction_by_default():
-    model = SignLSTM(10, 4, lstm_sizes=(8, 8, 8), dense_sizes=(8,))
-    assert not model.bidirectional
-    assert not any('reverse' in name for name in model.state_dict())
