@@ -9,6 +9,7 @@ from asl_data.train_split import (
     feature_stats,
     final_report,
     load_split_files,
+    split_glosses,
     split_signers,
 )
 
@@ -31,7 +32,7 @@ def split_fixture(tmp_path):
     splits.mkdir()
     write_csv(splits / 'train.csv', header, [['P1', '11-APPLE.mp4', 'APPLE', 'x'], ['P4', '44-NOT MIND.mp4', 'NOTMIND', 'x']])
     write_csv(splits / 'val.csv', header, [['P2', '22-APPLE.mp4', 'APPLE', 'x']])
-    write_csv(splits / 'test.csv', header, [['P3', '55-NOT MIND.mp4', 'NOTMIND', 'x'], ['P3', '33-APPLE 2.mp4', 'APPLE', 'x']])
+    write_csv(splits / 'test.csv', header, [['P3', '55-NOT MIND.mp4', 'NOTMIND', 'x'], ['P3', '33-APPLE 2.mp4', 'APPLE2', 'x']])
     return data, splits, tmp_path / 'rename_log.csv'
 
 
@@ -64,6 +65,26 @@ def test_load_split_files_rejects_unknown_words(tmp_path):
     data, splits, log = split_fixture(tmp_path)
     with pytest.raises(SystemExit, match='not in actions'):
         load_split_files(splits, log, data, ['APPLE'])
+
+
+def test_split_glosses_lists_every_gloss_of_the_three_csvs_once(tmp_path):
+    _, splits, _ = split_fixture(tmp_path)
+    assert split_glosses(splits) == ['APPLE', 'APPLE2', 'NOTMIND']
+
+
+def test_load_split_files_with_gloss_labels_labels_records_by_the_csv_gloss(tmp_path):
+    data, splits, log = split_fixture(tmp_path)
+    result = load_split_files(splits, log, data, ['APPLE', 'APPLE2', 'NOTMIND'], gloss_labels=True)
+    # Records are still found through the rename log; only the labels change
+    assert [Path(p).parent.name for p in result['test'][0]] == ['NOT_MIND', 'APPLE']
+    # APPLE_3 is the gloss APPLE2, a different sign from APPLE
+    assert {split: labels for split, (_, labels) in result.items()} == {'train': [0, 2], 'val': [0], 'test': [2, 1]}
+
+
+def test_load_split_files_with_gloss_labels_rejects_unknown_glosses(tmp_path):
+    data, splits, log = split_fixture(tmp_path)
+    with pytest.raises(SystemExit, match='glosses not in the class list'):
+        load_split_files(splits, log, data, ['APPLE', 'NOTMIND'], gloss_labels=True)
 
 
 def test_split_signers_counts_people_per_split(tmp_path):

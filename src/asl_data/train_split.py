@@ -61,6 +61,10 @@ Settings (.env):
     SPLIT_DIR    folder with ASL Citizen's train.csv, val.csv and test.csv,
                  which split the videos by signer (see load_split_files).
                  Unset: a random 95% / 5% train / test split of all records.
+    GLOSS_LABELS 1 (needs SPLIT_DIR) labels records by the CSVs' "Gloss"
+                 column: 2,731 classes, the sign variants of a word (KNIGHT1
+                 to KNIGHT4) kept apart, as in the ASL Citizen paper. 0
+                 (default): one class per DATA_PATH/WORD folder (2,303).
     RENAME_LOG   rename.py's log linking the CSVs' original video names to
                  the records (default: VIDEO_PATH/rename_log.csv)
 
@@ -156,7 +160,21 @@ def split_records(paths, labels, test_size=0.05, seed=0):
 SPLITS = ('train', 'val', 'test')
 
 
-def load_split_files(split_dir, rename_log, data_path, actions):
+def split_glosses(split_dir):
+    """Every gloss in the "Gloss" column of the three split CSVs, sorted.
+
+    ASL Citizen numbers the variants of a word as separate glosses (KNIGHT1
+    to KNIGHT4 are different signs); the video file names, and so the
+    DATA_PATH/WORD folders, do not tell them apart.
+    """
+    glosses = set()
+    for split in SPLITS:
+        with open(Path(split_dir) / f'{split}.csv', encoding='utf-8', newline='') as f:
+            glosses.update(row['Gloss'] for row in csv.DictReader(f))
+    return sorted(glosses)
+
+
+def load_split_files(split_dir, rename_log, data_path, actions, gloss_labels=False):
     """Records and labels of each split listed in split_dir/{train,val,test}.csv.
 
     The CSVs (ASL Citizen's) name the original videos ("<id>-<WORD>.mp4") in
@@ -164,6 +182,10 @@ def load_split_files(split_dir, rename_log, data_path, actions):
     WORD_n.mp4, whose keypoints asl-collect saved as data_path/WORD/n.npy.
     Returns {split: ([path, ...], [label, ...])}, in CSV order. Stops if any
     video cannot be matched to a record, so a split is never silently smaller.
+
+    Labels are positions in actions: of the record's WORD folder, or with
+    gloss_labels=True of the CSV's "Gloss" (actions then being
+    split_glosses()), which keeps a word's sign variants apart.
     """
     with open(rename_log, encoding='utf-8', newline='') as f:
         new_names = {row['old_name']: row['new_name'] for row in csv.DictReader(f)}
@@ -172,25 +194,28 @@ def load_split_files(split_dir, rename_log, data_path, actions):
     for split in SPLITS:
         csv_path = Path(split_dir) / f'{split}.csv'
         with open(csv_path, encoding='utf-8', newline='') as f:
-            videos = [row['Video file'] for row in csv.DictReader(f)]
+            rows = [(row['Video file'], row['Gloss']) for row in csv.DictReader(f)]
+        videos = [video for video, _ in rows]
         unlogged = [v for v in videos if v not in new_names]
         if unlogged:
             raise SystemExit(f'{len(unlogged)} videos in {csv_path} are not in the rename log '
                              f'{rename_log}, e.g. {unlogged[:3]}')
         paths, labels, missing, unknown = [], [], [], []
-        for video in videos:
+        for video, gloss in rows:
             word, n = Path(new_names[video]).stem.rsplit('_', 1)
-            if word not in label_map:
-                unknown.append(word)
+            label = gloss if gloss_labels else word
+            if label not in label_map:
+                unknown.append(label)
                 continue
             path = Path(data_path) / word / f'{n}.npy'
             if not path.exists():
                 missing.append(str(path))
                 continue
             paths.append(str(path))
-            labels.append(label_map[word])
+            labels.append(label_map[label])
         if unknown:
-            raise SystemExit(f'{len(unknown)} videos in {csv_path} are of words not in actions.txt, '
+            kind = 'glosses not in the class list' if gloss_labels else 'words not in actions.txt'
+            raise SystemExit(f'{len(unknown)} videos in {csv_path} are of {kind}, '
                              f'e.g. {sorted(set(unknown))[:3]}')
         if missing:
             raise SystemExit(f'{len(missing)} videos in {csv_path} have no record, e.g. {missing[:3]}. '
@@ -506,6 +531,7 @@ def train(epochs=None, workers=None):
     body_norm = os.getenv('BODY_NORM', '0') != '0'
     hand_norm = os.getenv('HAND_NORM', '0') != '0'
     velocity = os.getenv('VELOCITY', '0') != '0'
+    gloss_labels = os.getenv('GLOSS_LABELS', '0') != '0'
     print(f'Data path:  {os.path.abspath(data_path)}')
     print(f'Batch size: {batch_size}, learning rate: {learning_rate:g}, max epochs: {epochs}, '
           f'early stop after {patience} epochs without improvement, '
@@ -521,9 +547,14 @@ def train(epochs=None, workers=None):
     if not paths:
         raise SystemExit(f'No records found in {data_path}. Run asl-collect first.')
     split_dir = os.getenv('SPLIT_DIR')
+    if gloss_labels and not split_dir:
+        raise SystemExit('GLOSS_LABELS needs SPLIT_DIR (the glosses come from its CSVs).')
     if split_dir:
         rename_log = os.getenv('RENAME_LOG', os.path.join(os.getenv('VIDEO_PATH', 'data'), 'rename_log.csv'))
-        splits = load_split_files(split_dir, rename_log, data_path, actions)
+        if gloss_labels:
+            actions = split_glosses(split_dir)
+            print(f'Classes: {len(actions)} glosses from the split CSVs (GLOSS_LABELS)')
+        splits = load_split_files(split_dir, rename_log, data_path, actions, gloss_labels=gloss_labels)
         (X_train, y_train), (X_held, y_held), (X_test, y_test) = (splits[s] for s in SPLITS)
         held_name = 'val'  # picks the best epoch; the test set is only scored at the end
         print(f'Split: {os.path.abspath(split_dir)} (by signer). {len(X_train)} train, '
@@ -607,7 +638,7 @@ def train(epochs=None, workers=None):
                         'n_features': n_features, 'lstm_sizes': list(model.lstm_sizes),
                         'dense_sizes': list(model.dense_sizes), 'lstm_dropout': lstm_dropout,
                         'bidirectional': bidirectional, 'body_norm': body_norm, 'hand_norm': hand_norm,
-                        'velocity': velocity,
+                        'velocity': velocity, 'gloss_labels': gloss_labels,
                         'features': features, 'feature_index': feature_index,
                         'split': split_dir or 'random', 'epoch': epoch,
                         f'{held_name}_accuracy': held_accuracy}, model_path)
