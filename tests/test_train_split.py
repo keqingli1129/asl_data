@@ -177,3 +177,12 @@ def test_feature_stats_with_found_flags_cover_the_flags(tmp_path):
     mean, _ = feature_stats([str(path)], found_flags=True)
     assert len(mean) == 1662 + 2
     assert mean[-2:] == pytest.approx([1.0, 0.75])
+
+
+def test_feature_stats_with_finger_angles_cover_the_angles(tmp_path):
+    from asl_data.sign_detect import FINGER_ANGLE_VALUES
+    path = tmp_path / '0.npy'
+    np.save(path, np.random.default_rng(0).uniform(0.2, 0.8, size=(20, 1662)).astype('float32'))
+    mean, _ = feature_stats([str(path)], finger_angles=True)
+    assert len(mean) == 1662 + FINGER_ANGLE_VALUES
+    assert np.all(np.abs(mean[1662:]) <= 1)  # cosines

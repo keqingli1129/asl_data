@@ -73,6 +73,15 @@ Settings (.env):
                  inputs (default 0). With BODY_NORM a missing hand's (0, 0)
                  is the middle of the chest, so the model needs telling.
                  Saved with the model.
+    DOMINANT_HAND  1 mirrors each video whose left hand moves more than its
+                 right, so the main hand is always the right (default 0).
+    SMOOTH       1 averages each value with the frames before and after it
+                 (1/4, 1/2, 1/4) to remove jitter (default 0).
+    LEVEL_SHOULDERS  1 (needs BODY_NORM) turns each video so the shoulders
+                 are level (default 0).
+    FINGER_ANGLES  1 adds how much each finger joint bends and how far
+                 apart neighbouring fingers are, 38 more inputs (default 0).
+                 All four are saved with the model.
     GLOSS_LABELS 1 (needs SPLIT_DIR) labels records by the CSVs' "Gloss"
                  column: 2,731 classes, the sign variants of a word (KNIGHT1
                  to KNIGHT4) kept apart, as in the ASL Citizen paper. 0
@@ -355,7 +364,8 @@ def feature_stats(paths, max_videos=NORM_SAMPLE_VIDEOS, seed=0, **preparation):
     """Per-feature mean and std over the frames of up to max_videos records,
     accumulated in float64 so it never holds more than one record in memory.
     preparation (prepare_frames' options: body_norm, hand_norm, velocity,
-    fill_hands, trim_rest, hand_face, visibility_mask, found_flags) takes them after
+    fill_hands, trim_rest, hand_face, visibility_mask, found_flags,
+    dominant_hand, smooth, level_shoulders, finger_angles) takes them after
     prepare_frames, over the frames the model reads."""
     sample = paths if len(paths) <= max_videos else random.Random(seed).sample(paths, max_videos)
     total = total_sq = None
@@ -548,9 +558,17 @@ def train(epochs=None, workers=None):
     hand_face = os.getenv('HAND_FACE', '0') != '0'
     visibility_mask = os.getenv('VISIBILITY_MASK', '0') != '0'
     found_flags = os.getenv('FOUND_FLAGS', '0') != '0'
+    dominant_hand = os.getenv('DOMINANT_HAND', '0') != '0'
+    smooth = os.getenv('SMOOTH', '0') != '0'
+    level_shoulders = os.getenv('LEVEL_SHOULDERS', '0') != '0'
+    finger_angles = os.getenv('FINGER_ANGLES', '0') != '0'
+    if level_shoulders and not body_norm:
+        raise SystemExit('LEVEL_SHOULDERS turns the body as part of BODY_NORM; set BODY_NORM=1 too.')
     preparation = {'body_norm': body_norm, 'hand_norm': hand_norm, 'velocity': velocity,
                    'fill_hands': fill_hands, 'trim_rest': trim_rest, 'hand_face': hand_face,
-                   'visibility_mask': visibility_mask, 'found_flags': found_flags}
+                   'visibility_mask': visibility_mask, 'found_flags': found_flags,
+                   'dominant_hand': dominant_hand, 'smooth': smooth, 'level_shoulders': level_shoulders,
+                   'finger_angles': finger_angles}
     gloss_labels = os.getenv('GLOSS_LABELS', '0') != '0'
     print(f'Data path:  {os.path.abspath(data_path)}')
     print(f'Batch size: {batch_size}, learning rate: {learning_rate:g}, max epochs: {epochs}, '
@@ -563,7 +581,10 @@ def train(epochs=None, workers=None):
           f'fill hands: {"on" if fill_hands else "off"}, trim rest: {"on" if trim_rest else "off"}, '
           f'hand to face: {"on" if hand_face else "off"}, '
           f'visibility mask: {"on" if visibility_mask else "off"}, '
-          f'found flags: {"on" if found_flags else "off"}')
+          f'found flags: {"on" if found_flags else "off"}, '
+          f'dominant hand: {"on" if dominant_hand else "off"}, smooth: {"on" if smooth else "off"}, '
+          f'level shoulders: {"on" if level_shoulders else "off"}, '
+          f'finger angles: {"on" if finger_angles else "off"}')
 
     actions = load_actions(data_path)
     print(f'Actions: {len(actions)}')
@@ -595,13 +616,13 @@ def train(epochs=None, workers=None):
         raise SystemExit(f'FEATURES={features} needs {N_KEYPOINT_VALUES}-value frames from '
                          f'extract_keypoints, but the records have {n_features}. Use FEATURES=all.')
     if any(v for k, v in preparation.items() if k != 'velocity') and n_features != N_KEYPOINT_VALUES:
-        raise SystemExit(f'BODY_NORM, HAND_NORM, FILL_HANDS, TRIM_REST, HAND_FACE, VISIBILITY_MASK and FOUND_FLAGS need {N_KEYPOINT_VALUES}-value frames from '
+        raise SystemExit(f'BODY_NORM, HAND_NORM, FILL_HANDS, TRIM_REST, HAND_FACE, VISIBILITY_MASK, FOUND_FLAGS and batch B need {N_KEYPOINT_VALUES}-value frames from '
                          f'extract_keypoints, but the records have {n_features}.')
     model = SignLSTM(n_features, len(actions), lstm_sizes=lstm_sizes, feature_index=feature_index,
                      lstm_dropout=lstm_dropout,
                      **preparation).to(DEVICE)
     n_inputs = model.lstm1.input_size
-    print(f'Features: {features}{" + hand shapes" if hand_norm else ""}{" + hand to face" if hand_face else ""}{" + velocity" if velocity else ""}{" + found flags" if found_flags else ""} '
+    print(f'Features: {features}{" + hand shapes" if hand_norm else ""}{" + hand to face" if hand_face else ""}{" + finger angles" if finger_angles else ""}{" + velocity" if velocity else ""}{" + found flags" if found_flags else ""} '
           f'({n_inputs} model inputs per frame from {n_features} values)')
     print(f'Model: LSTM {list(model.lstm_sizes)}, Dense {list(model.dense_sizes)}, '
           f'{sum(p.numel() for p in model.parameters()):,} parameters')

@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 from torch import nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_sequence
 
-from asl_data.augment import X_COLUMNS
+from asl_data.augment import MIRROR_COLUMNS, X_COLUMNS
 from asl_data.utils import mediapipe_utils as mpfs
 from asl_data.utils.mediapipe_utils import (
     HAND_POINTS,
@@ -127,7 +127,7 @@ LEFT_SHOULDER, RIGHT_SHOULDER = 11, 12
 TYPICAL_SHOULDER_WIDTH = 0.4
 
 
-def normalize_to_body(x):
+def normalize_to_body(x, level=False):
     """Express every point relative to the signer's body instead of the image.
 
     x is a padded batch, shape (videos, frames, 1662). For each video, the
@@ -141,6 +141,10 @@ def normalize_to_body(x):
     movement (leaning, turning) is kept. Frames without shoulders (padding,
     missed detections) do not count toward them. Undetected points stay
     zero and pose visibility is unchanged. Returns a new tensor.
+
+    level=True also turns each video about that center so the line between
+    the shoulders (averaged like the center) is level, undoing a leaning
+    signer or a tilted camera.
     """
     left = x[..., LEFT_SHOULDER * POSE_VALUES:LEFT_SHOULDER * POSE_VALUES + 3]
     right = x[..., RIGHT_SHOULDER * POSE_VALUES:RIGHT_SHOULDER * POSE_VALUES + 3]
@@ -152,14 +156,21 @@ def normalize_to_body(x):
     has_body = count > 0
     center = torch.where(has_body[:, None], center, torch.full_like(center, 0.5))
     width = torch.where(has_body, width, torch.full_like(width, TYPICAL_SHOULDER_WIDTH)).clamp(min=1e-3)
+    # The smallest turn that makes the shoulder line horizontal, whichever
+    # side of the image each shoulder is on (a mirrored webcam swaps them)
+    line = ((left[..., :2] - right[..., :2]) * found[..., None]).sum(1)
+    side = torch.where(line[:, 0] < 0, -1.0, 1.0).to(x.dtype)
+    angle = torch.atan2(line[:, 1] * side, line[:, 0] * side) if level else torch.zeros_like(width)
+    cos, sin = torch.cos(angle)[:, None, None], torch.sin(angle)[:, None, None]
 
     columns = torch.as_tensor(X_COLUMNS, device=x.device)
     px, py, pz = x[..., columns], x[..., columns + 1], x[..., columns + 2]
     missing = (px == 0) & (py == 0) & (pz == 0)
     width = width[:, None, None]
+    dx, dy = px - center[:, None, None, 0], py - center[:, None, None, 1]
     out = x.clone()
-    out[..., columns] = torch.where(missing, 0, (px - center[:, None, None, 0]) / width)
-    out[..., columns + 1] = torch.where(missing, 0, (py - center[:, None, None, 1]) / width)
+    out[..., columns] = torch.where(missing, 0, (cos * dx + sin * dy) / width)
+    out[..., columns + 1] = torch.where(missing, 0, (cos * dy - sin * dx) / width)
     out[..., columns + 2] = torch.where(missing, 0, pz / width)
     return out
 
@@ -311,15 +322,95 @@ def hand_face_offsets(x):
     return torch.cat(values, dim=-1)
 
 
+def to_dominant_right(x):
+    """Mirror (augment.mirror_frames) each video whose left hand moves more
+    than its right, so the hand doing most of the sign is always the right
+    one and the model learns each sign once, not once per handedness. A
+    hand's movement is how far its wrist travels between frames where the
+    hand is found. x is (videos, frames, 1662); returns a new tensor."""
+    travel = []
+    for start, _ in POSE_HAND_POINTS:
+        wrist = x[..., start:start + XYZ]
+        found = x[..., start:start + HAND_POINTS * XYZ].ne(0).any(-1)
+        both = found[:, 1:] & found[:, :-1]
+        step = torch.linalg.vector_norm(wrist[:, 1:, :2] - wrist[:, :-1, :2], dim=-1)
+        travel.append((step * both).sum(1))
+    left_leads = travel[0] > travel[1]
+    mirrored = x[..., torch.as_tensor(MIRROR_COLUMNS, device=x.device)]
+    columns = torch.as_tensor(X_COLUMNS, device=x.device)
+    px, py, pz = mirrored[..., columns], mirrored[..., columns + 1], mirrored[..., columns + 2]
+    missing = (px == 0) & (py == 0) & (pz == 0)
+    mirrored[..., columns] = torch.where(missing, 0, 1 - px)
+    return torch.where(left_leads[:, None, None], mirrored, x)
+
+
+# Smoothing weights for the previous, current and next frame
+SMOOTHING = (0.25, 0.5, 0.25)
+
+
+def smooth_frames(x):
+    """Average every value with its neighbours in time (SMOOTHING weights)
+    to take out MediaPipe's frame-to-frame jitter. A neighbour that is 0
+    (not detected, or padding) does not count and the weights of the rest
+    are rescaled; a value that is 0 stays 0. x is (videos, frames, values)."""
+    found = x.ne(0).to(x.dtype)
+    zeros = torch.zeros_like(x[:, :1])
+    previous, following = torch.cat([zeros, x[:, :-1]], dim=1), torch.cat([x[:, 1:], zeros], dim=1)
+    found_prev, found_next = torch.cat([zeros, found[:, :-1]], dim=1), torch.cat([found[:, 1:], zeros], dim=1)
+    a, b, c = SMOOTHING
+    total = a * previous * found_prev + b * x + c * following * found_next
+    weight = a * found_prev + b * found + c * found_next
+    return torch.where(found.bool(), total / weight.clamp(min=1e-6), 0)
+
+
+# Each finger's points from its knuckle to its tip (thumb, index, middle, ring, pinky)
+FINGERS = tuple(tuple(range(1 + 4 * f, 5 + 4 * f)) for f in range(5))
+FINGER_ANGLE_VALUES = 2 * (5 * 3 + 4)  # per hand: 3 joints per finger, 4 spreads between fingers
+
+
+def _cosine(a, b):
+    norms = torch.linalg.vector_norm(a, dim=-1) * torch.linalg.vector_norm(b, dim=-1)
+    return (a * b).sum(-1) / norms.clamp(min=1e-6)
+
+
+def finger_joint_angles(x):
+    """How each hand is shaped, as angles that stay the same wherever the
+    hand is, however big it is and however it is turned: for every finger
+    joint (3 per finger, the first at the knuckle measured from the wrist)
+    the cosine of the angle between the bones on either side (1 straight,
+    0 bent at a right angle), then for each pair of neighbouring fingers
+    the cosine of the angle between them (knuckle to tip). Returns (..., 38):
+    left hand then right; zeros for a hand MediaPipe did not find."""
+    values = []
+    for start, _ in POSE_HAND_POINTS:
+        hand = x[..., start:start + HAND_POINTS * XYZ].unflatten(-1, (HAND_POINTS, XYZ))
+        found = hand.ne(0).any(-1).any(-1)[..., None]
+        angles = []
+        for finger in FINGERS:
+            chain = (WRIST, *finger)
+            for i in range(1, 4):
+                bone_in = hand[..., chain[i], :] - hand[..., chain[i - 1], :]
+                bone_out = hand[..., chain[i + 1], :] - hand[..., chain[i], :]
+                angles.append(_cosine(bone_in, bone_out))
+        direction = [hand[..., f[-1], :] - hand[..., f[0], :] for f in FINGERS]
+        angles += [_cosine(direction[i], direction[i + 1]) for i in range(4)]
+        values.append(torch.where(found, torch.stack(angles, dim=-1), 0))
+    return torch.cat(values, dim=-1)
+
+
 def prepare_frames(x, lengths, body_norm=False, hand_norm=False, velocity=False,
                    fill_hands=False, trim_rest=False, hand_face=False, visibility_mask=False,
-                   found_flags=False):
+                   found_flags=False, dominant_hand=False, smooth=False, level_shoulders=False,
+                   finger_angles=False):
     """The frames as the model reads them, before standardizing, in this
     order: hidden pose points dropped (mask_hidden_pose) if visibility_mask,
     short hand gaps filled (fill_hand_gaps) if fill_hands, rest frames cut
-    (cut_rest_frames) if trim_rest, placed relative to the body if body_norm;
+    (cut_rest_frames) if trim_rest, turned to the dominant right hand
+    (to_dominant_right) if dominant_hand, smoothed (smooth_frames) if
+    smooth, placed relative to the body if body_norm (with the shoulders
+    made level if level_shoulders);
     then appended: hand_shapes (126 values) if hand_norm, hand_face_offsets
-    (32) if hand_face, and if velocity the frame_velocity of all of these (doubling
+    (32) if hand_face, finger_joint_angles (38) if finger_angles, and if velocity the frame_velocity of all of these (doubling
     the values). Last, if found_flags, 2 values saying whether the left and
     the right hand were found (1) or not (0) in each frame: after body_norm
     a missing hand's (0, 0) is the middle of the chest, where hands often
@@ -331,15 +422,21 @@ def prepare_frames(x, lengths, body_norm=False, hand_norm=False, velocity=False,
         x = fill_hand_gaps(x)
     if trim_rest:
         x, lengths = cut_rest_frames(x, lengths)
+    if dominant_hand:
+        x = to_dominant_right(x)
+    if smooth:
+        x = smooth_frames(x)
     # Read before body_norm, which moves a hand at the chest center to (0, 0)
     found = _hands_found(x).to(x.dtype) if found_flags else None
     if body_norm:
-        x = normalize_to_body(x)
+        x = normalize_to_body(x, level=level_shoulders)
     extra = []
     if hand_norm:
         extra.append(hand_shapes(x))
     if hand_face:
         extra.append(hand_face_offsets(x))
+    if finger_angles:
+        extra.append(finger_joint_angles(x))
     x = torch.cat([x, *extra], dim=-1)
     if velocity:
         x = torch.cat([x, frame_velocity(x)], dim=-1)
@@ -350,7 +447,8 @@ def prepare_frames(x, lengths, body_norm=False, hand_norm=False, velocity=False,
 
 # prepare_frames' options, each saved with a model under this name
 PREPARATION_OPTIONS = ('body_norm', 'hand_norm', 'velocity', 'fill_hands', 'trim_rest', 'hand_face',
-                       'visibility_mask', 'found_flags')
+                       'visibility_mask', 'found_flags', 'dominant_hand', 'smooth', 'level_shoulders',
+                       'finger_angles')
 
 
 class SignLSTM(nn.Module):
@@ -389,13 +487,16 @@ class SignLSTM(nn.Module):
 
     visibility_mask, fill_hands, trim_rest and hand_face clean the frames
     and add where the hands are relative to the face; found_flags adds
-    whether each hand was found (see prepare_frames).
+    whether each hand was found; dominant_hand, smooth, level_shoulders and
+    finger_angles turn, smooth and level the frames and add how each
+    finger bends (see prepare_frames).
     Saved with the model too, so live predictions get the same treatment.
     """
     def __init__(self, n_features, n_classes, lstm_sizes=LSTM_SIZES, dense_sizes=DENSE_SIZES,
                  feature_index=None, lstm_dropout=0.0, body_norm=False, hand_norm=False, velocity=False,
                  fill_hands=False, trim_rest=False, hand_face=False, visibility_mask=False,
-                 found_flags=False):
+                 found_flags=False, dominant_hand=False, smooth=False, level_shoulders=False,
+                 finger_angles=False):
         super().__init__()
         self.body_norm = body_norm
         self.hand_norm = hand_norm
@@ -405,10 +506,15 @@ class SignLSTM(nn.Module):
         self.hand_face = hand_face
         self.visibility_mask = visibility_mask
         self.found_flags = found_flags
+        self.dominant_hand = dominant_hand
+        self.smooth = smooth
+        self.level_shoulders = level_shoulders
+        self.finger_angles = finger_angles
         # Values per frame after prepare_frames: positions (frame columns,
         # then hand shapes, then hand-to-face), then their velocities if velocity
         n_positions = (n_features + (HAND_SHAPE_VALUES if hand_norm else 0)
-                       + (HAND_FACE_VALUES if hand_face else 0))
+                       + (HAND_FACE_VALUES if hand_face else 0)
+                       + (FINGER_ANGLE_VALUES if finger_angles else 0))
         n_prepared = n_positions * (2 if velocity else 1) + (FOUND_FLAG_VALUES if found_flags else 0)
         self.lstm_sizes = tuple(lstm_sizes)
         self.dense_sizes = tuple(dense_sizes)
@@ -499,7 +605,11 @@ def load_trained_model(model_path=None):
                      trim_rest=checkpoint.get('trim_rest', False),
                      hand_face=checkpoint.get('hand_face', False),
                      visibility_mask=checkpoint.get('visibility_mask', False),
-                     found_flags=checkpoint.get('found_flags', False)).to(DEVICE)
+                     found_flags=checkpoint.get('found_flags', False),
+                     dominant_hand=checkpoint.get('dominant_hand', False),
+                     smooth=checkpoint.get('smooth', False),
+                     level_shoulders=checkpoint.get('level_shoulders', False),
+                     finger_angles=checkpoint.get('finger_angles', False)).to(DEVICE)
     model.load_state_dict(checkpoint['model_state'])
     model.eval()
     print(f'Loaded {model_path}')

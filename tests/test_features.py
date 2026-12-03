@@ -545,3 +545,123 @@ def test_checkpoint_round_trip_keeps_found_flags(tmp_path):
     assert load_trained_model(tmp_path / 'f.pt')[0].found_flags
     save_checkpoint(tmp_path / 'old.pt', SignLSTM(N_KEYPOINT_VALUES, 3, **SMALL), {})
     assert not load_trained_model(tmp_path / 'old.pt')[0].found_flags
+
+
+# --- Batch B: dominant hand, smoothing, level shoulders, finger angles ---
+
+def moving_hand_record(side, n_frames=10, seed=0):
+    """body_record frames where one hand ('left' or 'right') moves across the
+    image and the other stays still."""
+    frames = body_record(n_frames, seed)
+    rng = np.random.default_rng(seed + 5)
+    still = rng.uniform(0.3, 0.7, 63)
+    moving = rng.uniform(0.3, 0.5, 63)
+    for start, name in ((LEFT_HAND_START, 'left'), (RIGHT_HAND_START, 'right')):
+        frames[:, start:start + 63] = still
+        if name == side:
+            frames[:, start:start + 63] = moving + np.linspace(0, 0.2, n_frames)[:, None]
+    return frames
+
+
+def test_dominant_hand_mirrors_videos_signed_mainly_with_the_left_hand():
+    from asl_data.augment import mirror_frames
+    from asl_data.sign_detect import to_dominant_right
+    left, right = moving_hand_record('left'), moving_hand_record('right', seed=1)
+    x, _ = make_batch([left, right])
+    out = to_dominant_right(x).numpy()
+    assert np.allclose(out[0], mirror_frames(left), atol=1e-6)
+    assert np.array_equal(out[1], right)
+
+
+def test_smooth_frames_averages_each_value_with_its_found_neighbours():
+    from asl_data.sign_detect import smooth_frames
+    frames = signing_record(rest_after=2)
+    out = smooth_frames(torch.as_tensor(frames)[None])[0].numpy()
+    hand = right_hand(frames)
+    assert np.allclose(right_hand(out)[4], 0.25 * hand[3] + 0.5 * hand[4] + 0.25 * hand[5], atol=1e-6)
+    assert np.allclose(right_hand(out)[9], (0.25 * hand[8] + 0.5 * hand[9]) / 0.75, atol=1e-6)  # next is missing
+    assert not right_hand(out)[10:].any()  # missing stays missing
+    still = np.tile(frames[:1], (6, 1))
+    assert np.allclose(smooth_frames(torch.as_tensor(still)[None])[0].numpy(), still, atol=1e-6)
+
+
+def test_level_shoulders_undoes_a_tilt_of_the_body():
+    from asl_data.augment import transform_frames
+    from asl_data.sign_detect import normalize_to_body
+    frames = body_record()
+    tilted = transform_frames(frames, angle_deg=12)
+
+    def level(f):
+        return normalize_to_body(torch.as_tensor(f)[None], level=True)[0].numpy()
+
+    assert np.allclose(level(tilted), level(frames), atol=1e-4)
+    assert np.allclose(level(frames), normalized(frames), atol=1e-5)  # already level: unchanged
+    assert not np.allclose(normalized(tilted), normalized(frames), atol=1e-2)
+
+
+def finger_hand(bend_index=False):
+    """One right hand with every finger straight up from the wrist (index
+    finger bent 90 degrees at its middle joint if bend_index)."""
+    frames = body_record(1)
+    frames[:, LEFT_HAND_START:] = 0
+    hand = np.zeros((21, 3), dtype='float32')
+    for finger, x in enumerate((0.40, 0.45, 0.50, 0.55, 0.60)):
+        for joint in range(4):
+            hand[1 + 4 * finger + joint] = (x, 0.5 - 0.03 * (joint + 1), 0)
+    hand[0] = (0.5, 0.5, 0)
+    if bend_index:
+        hand[7] = hand[6] + (0.03, 0, 0)
+        hand[8] = hand[6] + (0.06, 0, 0)
+    right_hand(frames)[:] = hand.reshape(-1)
+    return frames
+
+
+def test_finger_angles_measure_how_much_each_joint_bends():
+    from asl_data.sign_detect import FINGER_ANGLE_VALUES, finger_joint_angles
+    straight = finger_joint_angles(torch.as_tensor(finger_hand()))[0].numpy()
+    bent = finger_joint_angles(torch.as_tensor(finger_hand(bend_index=True)))[0].numpy()
+    assert straight.shape == (FINGER_ANGLE_VALUES,)
+    right = straight[FINGER_ANGLE_VALUES // 2:]
+    assert not straight[:FINGER_ANGLE_VALUES // 2].any()  # left hand not found
+    # Index finger bends: the joint at point 6 (between bones 5-6 and 6-7) is now 90 degrees
+    changed = np.flatnonzero(~np.isclose(bent[FINGER_ANGLE_VALUES // 2:], right, atol=1e-5))
+    assert np.isclose(bent[FINGER_ANGLE_VALUES // 2:][4], 0.0, atol=1e-5)  # cos 90 degrees
+    # Only that joint and the spread between the index finger and its neighbours
+    assert changed.tolist() == [4, 15, 16]
+
+
+def test_finger_angles_ignore_where_the_hand_is_its_size_and_its_turn():
+    from asl_data.augment import transform_frames
+    from asl_data.sign_detect import finger_joint_angles
+    frames = finger_hand(bend_index=True)
+    moved = transform_frames(frames, angle_deg=25, scale=1.3, shift=(0.05, -0.02))
+    assert np.allclose(finger_joint_angles(torch.as_tensor(moved)).numpy(),
+                       finger_joint_angles(torch.as_tensor(frames)).numpy(), atol=1e-4)
+
+
+def test_model_with_batch_b_adds_finger_angle_inputs_and_runs():
+    from asl_data.sign_detect import FINGER_ANGLE_VALUES, HAND_SHAPE_VALUES
+    columns = feature_indices('hands_pose')
+    model = SignLSTM(N_KEYPOINT_VALUES, 3, feature_index=columns, body_norm=True, hand_norm=True, velocity=True,
+                     dominant_hand=True, smooth=True, level_shoulders=True, finger_angles=True,
+                     **SMALL).to(DEVICE).eval()
+    assert model.lstm1.input_size == 2 * (len(columns) + HAND_SHAPE_VALUES + FINGER_ANGLE_VALUES)
+    x, lengths = make_batch([moving_hand_record('left'), signing_record(seed=4)])
+    with torch.no_grad():
+        out = model(x.to(DEVICE), lengths)
+    assert out.shape == (2, 3) and torch.isfinite(out).all()
+
+
+def test_checkpoint_round_trip_keeps_batch_b(tmp_path):
+    flags = {'dominant_hand': True, 'smooth': True, 'level_shoulders': True, 'finger_angles': True}
+    torch.manual_seed(0)
+    model = SignLSTM(N_KEYPOINT_VALUES, 3, body_norm=True, **flags, **SMALL).to(DEVICE).eval()
+    save_checkpoint(tmp_path / 'b.pt', model, {'body_norm': True, **flags})
+    loaded, _ = load_trained_model(tmp_path / 'b.pt')
+    assert all(getattr(loaded, name) for name in flags)
+    x, lengths = make_batch([moving_hand_record('left')])
+    with torch.no_grad():
+        assert torch.allclose(model(x.to(DEVICE), lengths), loaded(x.to(DEVICE), lengths))
+    save_checkpoint(tmp_path / 'old.pt', SignLSTM(N_KEYPOINT_VALUES, 3, **SMALL), {})
+    old, _ = load_trained_model(tmp_path / 'old.pt')
+    assert not any(getattr(old, name) for name in flags)
