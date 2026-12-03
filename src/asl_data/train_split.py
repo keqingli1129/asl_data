@@ -59,6 +59,20 @@ Settings (.env):
     SPLIT_DIR    folder with ASL Citizen's train.csv, val.csv and test.csv,
                  which split the videos by signer (see load_split_files).
                  Unset: a random 95% / 5% train / test split of all records.
+    VISIBILITY_MASK  1 drops pose points MediaPipe marks as barely visible
+                 (mostly guesses for an arm outside the image), keeping a
+                 wrist while its hand is found (default 0). Saved with the model.
+    FILL_HANDS   1 fills in a hand lost for up to 10 frames, in a straight
+                 line across the gap (default 0). Saved with the model.
+    TRIM_REST    1 cuts each video to the frames where a hand is found,
+                 plus 2 on each side, dropping the hands-down rest at the
+                 start and end (default 0). Saved with the model.
+    HAND_FACE    1 adds where each hand is relative to the nose and mouth,
+                 32 more inputs per frame (default 0). Saved with the model.
+    FOUND_FLAGS  1 adds whether each hand was found in each frame, 2 more
+                 inputs (default 0). With BODY_NORM a missing hand's (0, 0)
+                 is the middle of the chest, so the model needs telling.
+                 Saved with the model.
     GLOSS_LABELS 1 (needs SPLIT_DIR) labels records by the CSVs' "Gloss"
                  column: 2,731 classes, the sign variants of a word (KNIGHT1
                  to KNIGHT4) kept apart, as in the ASL Citizen paper. 0
@@ -337,19 +351,20 @@ def collate(items):
     return x, lengths, torch.tensor(labels)
 
 
-def feature_stats(paths, max_videos=NORM_SAMPLE_VIDEOS, seed=0, body_norm=False, hand_norm=False,
-                  velocity=False):
+def feature_stats(paths, max_videos=NORM_SAMPLE_VIDEOS, seed=0, **preparation):
     """Per-feature mean and std over the frames of up to max_videos records,
     accumulated in float64 so it never holds more than one record in memory.
-    body_norm, hand_norm and velocity take them after prepare_frames, as the
-    model sees the frames."""
+    preparation (prepare_frames' options: body_norm, hand_norm, velocity,
+    fill_hands, trim_rest, hand_face, visibility_mask, found_flags) takes them after
+    prepare_frames, over the frames the model reads."""
     sample = paths if len(paths) <= max_videos else random.Random(seed).sample(paths, max_videos)
     total = total_sq = None
     n = 0
     for p in sample:
         frames = np.load(p).astype(np.float32)
-        if body_norm or hand_norm or velocity:
-            frames = prepare_frames(torch.from_numpy(frames)[None], body_norm, hand_norm, velocity)[0].numpy()
+        if any(preparation.values()):
+            x, lengths = prepare_frames(torch.from_numpy(frames)[None], torch.tensor([len(frames)]), **preparation)
+            frames = x[0, :int(lengths[0])].numpy()
         frames = frames.astype(np.float64)
         if total is None:
             total = np.zeros(frames.shape[1])
@@ -528,6 +543,14 @@ def train(epochs=None, workers=None):
     body_norm = os.getenv('BODY_NORM', '0') != '0'
     hand_norm = os.getenv('HAND_NORM', '0') != '0'
     velocity = os.getenv('VELOCITY', '0') != '0'
+    fill_hands = os.getenv('FILL_HANDS', '0') != '0'
+    trim_rest = os.getenv('TRIM_REST', '0') != '0'
+    hand_face = os.getenv('HAND_FACE', '0') != '0'
+    visibility_mask = os.getenv('VISIBILITY_MASK', '0') != '0'
+    found_flags = os.getenv('FOUND_FLAGS', '0') != '0'
+    preparation = {'body_norm': body_norm, 'hand_norm': hand_norm, 'velocity': velocity,
+                   'fill_hands': fill_hands, 'trim_rest': trim_rest, 'hand_face': hand_face,
+                   'visibility_mask': visibility_mask, 'found_flags': found_flags}
     gloss_labels = os.getenv('GLOSS_LABELS', '0') != '0'
     print(f'Data path:  {os.path.abspath(data_path)}')
     print(f'Batch size: {batch_size}, learning rate: {learning_rate:g}, max epochs: {epochs}, '
@@ -536,7 +559,11 @@ def train(epochs=None, workers=None):
           f'augmentation: {f"on, mirror {mirror_prob:g}{", signer" if signer_augment else ""}" if use_augment else "off"}, label smoothing: {label_smoothing:g}, '
           f'weight decay: {weight_decay:g}, LSTM dropout: {lstm_dropout:g}, '
           f'body normalization: {"on" if body_norm else "off"}, '
-          f'hand shapes: {"on" if hand_norm else "off"}, velocity: {"on" if velocity else "off"}')
+          f'hand shapes: {"on" if hand_norm else "off"}, velocity: {"on" if velocity else "off"}, '
+          f'fill hands: {"on" if fill_hands else "off"}, trim rest: {"on" if trim_rest else "off"}, '
+          f'hand to face: {"on" if hand_face else "off"}, '
+          f'visibility mask: {"on" if visibility_mask else "off"}, '
+          f'found flags: {"on" if found_flags else "off"}')
 
     actions = load_actions(data_path)
     print(f'Actions: {len(actions)}')
@@ -567,19 +594,19 @@ def train(epochs=None, workers=None):
     if feature_index is not None and n_features != N_KEYPOINT_VALUES:
         raise SystemExit(f'FEATURES={features} needs {N_KEYPOINT_VALUES}-value frames from '
                          f'extract_keypoints, but the records have {n_features}. Use FEATURES=all.')
-    if (body_norm or hand_norm) and n_features != N_KEYPOINT_VALUES:
-        raise SystemExit(f'BODY_NORM and HAND_NORM need {N_KEYPOINT_VALUES}-value frames from '
+    if any(v for k, v in preparation.items() if k != 'velocity') and n_features != N_KEYPOINT_VALUES:
+        raise SystemExit(f'BODY_NORM, HAND_NORM, FILL_HANDS, TRIM_REST, HAND_FACE, VISIBILITY_MASK and FOUND_FLAGS need {N_KEYPOINT_VALUES}-value frames from '
                          f'extract_keypoints, but the records have {n_features}.')
     model = SignLSTM(n_features, len(actions), lstm_sizes=lstm_sizes, feature_index=feature_index,
                      lstm_dropout=lstm_dropout,
-                     body_norm=body_norm, hand_norm=hand_norm, velocity=velocity).to(DEVICE)
+                     **preparation).to(DEVICE)
     n_inputs = model.lstm1.input_size
-    print(f'Features: {features}{" + hand shapes" if hand_norm else ""}{" + velocity" if velocity else ""} '
+    print(f'Features: {features}{" + hand shapes" if hand_norm else ""}{" + hand to face" if hand_face else ""}{" + velocity" if velocity else ""}{" + found flags" if found_flags else ""} '
           f'({n_inputs} model inputs per frame from {n_features} values)')
     print(f'Model: LSTM {list(model.lstm_sizes)}, Dense {list(model.dense_sizes)}, '
           f'{sum(p.numel() for p in model.parameters()):,} parameters')
     # Standardize inputs using training records only (held-out videos stay unseen)
-    mean, std = feature_stats(X_train, body_norm=body_norm, hand_norm=hand_norm, velocity=velocity)
+    mean, std = feature_stats(X_train, **preparation)
     model.feature_mean.copy_(torch.from_numpy(mean))
     model.feature_std.copy_(torch.from_numpy(std))
 
@@ -634,8 +661,7 @@ def train(epochs=None, workers=None):
             torch.save({'model_state': model.state_dict(), 'actions': [str(a) for a in actions],
                         'n_features': n_features, 'lstm_sizes': list(model.lstm_sizes),
                         'dense_sizes': list(model.dense_sizes), 'lstm_dropout': lstm_dropout,
-                        'body_norm': body_norm, 'hand_norm': hand_norm,
-                        'velocity': velocity, 'gloss_labels': gloss_labels,
+                        **preparation, 'gloss_labels': gloss_labels,
                         'features': features, 'feature_index': feature_index,
                         'split': split_dir or 'random', 'epoch': epoch,
                         f'{held_name}_accuracy': held_accuracy}, model_path)

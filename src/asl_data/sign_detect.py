@@ -14,6 +14,7 @@ from asl_data.utils import mediapipe_utils as mpfs
 from asl_data.utils.mediapipe_utils import (
     HAND_POINTS,
     LEFT_HAND_START,
+    POSE_POINTS,
     POSE_VALUES,
     RIGHT_HAND_START,
     XYZ,
@@ -200,18 +201,156 @@ def frame_velocity(x):
     return torch.where(both_found, x - previous, 0)
 
 
-def prepare_frames(x, body_norm=False, hand_norm=False, velocity=False):
-    """The frames as the model reads them, before standardizing: placed
-    relative to the body if body_norm, with hand_shapes appended (126 more
-    values per frame) if hand_norm, then, if velocity, the frame_velocity of
-    all of these appended (doubling the values per frame)."""
+# Pose points MediaPipe often guesses when they are hidden or outside the
+# image; it marks them with low visibility
+MIN_VISIBILITY = 0.5
+# Each hand's pose wrist and pose finger points, kept whatever their
+# visibility while that hand is found (MediaPipe's left hand is at pose 15)
+POSE_HAND_POINTS = ((LEFT_HAND_START, (15, 17, 19, 21)), (RIGHT_HAND_START, (16, 18, 20, 22)))
+# Longest run of frames in which a lost hand is filled in (95% of the gaps
+# in ASL Citizen are this short); longer ones are the hand really gone
+MAX_HAND_GAP = 10
+# Frames kept on each side of the signing part when trimming the rest frames
+REST_MARGIN = 2
+# Hand points measured from the face: wrist, thumb tip, index tip, middle tip
+HAND_FACE_POINTS = (0, 4, 8, 12)
+NOSE, MOUTH_LEFT, MOUTH_RIGHT = 0, 9, 10
+HAND_FACE_VALUES = 2 * len(HAND_FACE_POINTS) * 2 * 2  # hands x points x (nose, mouth) x (x, y)
+FOUND_FLAG_VALUES = 2  # left hand found, right hand found
+
+
+def _hands_found(x):
+    """(..., frames, 2): whether MediaPipe found the left and the right hand."""
+    return torch.stack([x[..., start:start + HAND_POINTS * XYZ].ne(0).any(-1)
+                        for start in (LEFT_HAND_START, RIGHT_HAND_START)], dim=-1)
+
+
+def mask_hidden_pose(x):
+    """Pose points with visibility under MIN_VISIBILITY become undetected
+    (x, y, z set to 0), so the model is not taught MediaPipe's guesses for
+    an arm outside the image. A wrist and its finger points are kept while
+    their hand is found: the hand itself shows where they are. The
+    visibility values stay. x is (..., 1662); returns a new tensor."""
+    pose = x[..., :POSE_POINTS * POSE_VALUES].unflatten(-1, (POSE_POINTS, POSE_VALUES))
+    hidden = pose[..., 3] < MIN_VISIBILITY
+    found = _hands_found(x)
+    for side, (_, points) in enumerate(POSE_HAND_POINTS):
+        hidden[..., list(points)] &= ~found[..., side:side + 1]
+    out = x.clone()
+    out_pose = out[..., :POSE_POINTS * POSE_VALUES].unflatten(-1, (POSE_POINTS, POSE_VALUES))
+    out_pose[..., :3] = torch.where(hidden[..., None], 0, pose[..., :3])
+    out[..., :POSE_POINTS * POSE_VALUES] = out_pose.flatten(-2)
+    return out
+
+
+def fill_hand_gaps(x, max_gap=MAX_HAND_GAP):
+    """Fill in a hand MediaPipe lost for up to max_gap frames (often in fast
+    motion), moving it in a straight line from the last frame before the
+    gap to the first frame after it. Gaps at the start or end of a video
+    (or before padding) are not filled: there is nothing on both sides.
+    x is (videos, frames, 1662); returns a new tensor."""
+    n_frames = x.shape[1]
+    t = torch.arange(n_frames, device=x.device)
+    out = x.clone()
+    for side, (start, _) in enumerate(POSE_HAND_POINTS):
+        hand = x[..., start:start + HAND_POINTS * XYZ]
+        found = hand.ne(0).any(-1)  # (videos, frames)
+        before = torch.where(found, t, -1).cummax(1).values
+        after = torch.where(found, t, n_frames).flip(1).cummin(1).values.flip(1)
+        fill = ~found & (before >= 0) & (after < n_frames) & (after - before - 1 <= max_gap)
+        a = hand.gather(1, before.clamp(0, n_frames - 1)[..., None].expand_as(hand))
+        b = hand.gather(1, after.clamp(0, n_frames - 1)[..., None].expand_as(hand))
+        weight = ((t - before) / (after - before).clamp(min=1)).to(x.dtype)[..., None]
+        out[..., start:start + HAND_POINTS * XYZ] = torch.where(fill[..., None], a + (b - a) * weight, hand)
+    return out
+
+
+def cut_rest_frames(x, lengths, margin=REST_MARGIN):
+    """Cut each video to the frames where a hand is found, plus margin frames
+    on each side: ASL Citizen signers start and end with their hands down
+    (no hand found in ~97% of those frames). A video with no hand found is
+    kept whole. x is (videos, frames, values) padded with zeros after each
+    video's length; returns (trimmed x, new lengths), still padded."""
+    n_frames = x.shape[1]
+    lengths = lengths.to(x.device)
+    t = torch.arange(n_frames, device=x.device)
+    active = _hands_found(x).any(-1) & (t < lengths[:, None])
+    any_active = active.any(1)
+    first = torch.where(any_active, active.int().argmax(1), 0)
+    last = torch.where(any_active, n_frames - 1 - active.flip(1).int().argmax(1), lengths - 1)
+    start = (first - margin).clamp(min=0)
+    end = torch.minimum(last + margin, lengths - 1)
+    new_lengths = end - start + 1
+    index = (start[:, None] + t).clamp(max=n_frames - 1)
+    out = x.gather(1, index[..., None].expand_as(x))
+    out = torch.where((t < new_lengths[:, None])[..., None], out, 0)
+    return out[:, :int(new_lengths.max())], new_lengths
+
+
+def hand_face_offsets(x):
+    """Where each hand is relative to the face, the place that tells many
+    signs apart (forehead, chin, chest): HAND_FACE_POINTS of each hand
+    measured from the nose and from the mouth center (pose points), x and
+    y. In shoulder widths when x is body-normalized. Returns (..., 32): left
+    hand then right; zeros where the hand or that face point is missing."""
+    def pose_xy(point):
+        return x[..., point * POSE_VALUES:point * POSE_VALUES + 2]
+    nose = pose_xy(NOSE)
+    mouth = (pose_xy(MOUTH_LEFT) + pose_xy(MOUTH_RIGHT)) / 2
+    nose_found = nose.ne(0).any(-1)[..., None]
+    mouth_found = (pose_xy(MOUTH_LEFT).ne(0).any(-1) & pose_xy(MOUTH_RIGHT).ne(0).any(-1))[..., None]
+    found = _hands_found(x)
+    values = []
+    for side, (start, _) in enumerate(POSE_HAND_POINTS):
+        hand = x[..., start:start + HAND_POINTS * XYZ].unflatten(-1, (HAND_POINTS, XYZ))
+        points = hand[..., list(HAND_FACE_POINTS), :2]  # (..., 4, 2)
+        hand_found = found[..., side, None, None]
+        from_nose = torch.where(hand_found & nose_found[..., None], points - nose[..., None, :], 0)
+        from_mouth = torch.where(hand_found & mouth_found[..., None], points - mouth[..., None, :], 0)
+        values.append(torch.stack([from_nose, from_mouth], dim=-2).flatten(-3))
+    return torch.cat(values, dim=-1)
+
+
+def prepare_frames(x, lengths, body_norm=False, hand_norm=False, velocity=False,
+                   fill_hands=False, trim_rest=False, hand_face=False, visibility_mask=False,
+                   found_flags=False):
+    """The frames as the model reads them, before standardizing, in this
+    order: hidden pose points dropped (mask_hidden_pose) if visibility_mask,
+    short hand gaps filled (fill_hand_gaps) if fill_hands, rest frames cut
+    (cut_rest_frames) if trim_rest, placed relative to the body if body_norm;
+    then appended: hand_shapes (126 values) if hand_norm, hand_face_offsets
+    (32) if hand_face, and if velocity the frame_velocity of all of these (doubling
+    the values). Last, if found_flags, 2 values saying whether the left and
+    the right hand were found (1) or not (0) in each frame: after body_norm
+    a missing hand's (0, 0) is the middle of the chest, where hands often
+    are, so the model needs to be told. They get no velocity. x is
+    (videos, frames, 1662); returns (x, lengths)."""
+    if visibility_mask:
+        x = mask_hidden_pose(x)
+    if fill_hands:
+        x = fill_hand_gaps(x)
+    if trim_rest:
+        x, lengths = cut_rest_frames(x, lengths)
+    # Read before body_norm, which moves a hand at the chest center to (0, 0)
+    found = _hands_found(x).to(x.dtype) if found_flags else None
     if body_norm:
         x = normalize_to_body(x)
+    extra = []
     if hand_norm:
-        x = torch.cat([x, hand_shapes(x)], dim=-1)
+        extra.append(hand_shapes(x))
+    if hand_face:
+        extra.append(hand_face_offsets(x))
+    x = torch.cat([x, *extra], dim=-1)
     if velocity:
         x = torch.cat([x, frame_velocity(x)], dim=-1)
-    return x
+    if found_flags:
+        x = torch.cat([x, found], dim=-1)
+    return x, lengths
+
+
+# prepare_frames' options, each saved with a model under this name
+PREPARATION_OPTIONS = ('body_norm', 'hand_norm', 'velocity', 'fill_hands', 'trim_rest', 'hand_face',
+                       'visibility_mask', 'found_flags')
 
 
 class SignLSTM(nn.Module):
@@ -247,17 +386,30 @@ class SignLSTM(nn.Module):
     the previous frame (frame_velocity), doubling the inputs: the model
     gets how fast and which way each point moves directly instead of
     working it out from positions. Also saved with the model.
+
+    visibility_mask, fill_hands, trim_rest and hand_face clean the frames
+    and add where the hands are relative to the face; found_flags adds
+    whether each hand was found (see prepare_frames).
+    Saved with the model too, so live predictions get the same treatment.
     """
     def __init__(self, n_features, n_classes, lstm_sizes=LSTM_SIZES, dense_sizes=DENSE_SIZES,
-                 feature_index=None, lstm_dropout=0.0, body_norm=False, hand_norm=False, velocity=False):
+                 feature_index=None, lstm_dropout=0.0, body_norm=False, hand_norm=False, velocity=False,
+                 fill_hands=False, trim_rest=False, hand_face=False, visibility_mask=False,
+                 found_flags=False):
         super().__init__()
         self.body_norm = body_norm
         self.hand_norm = hand_norm
         self.velocity = velocity
+        self.fill_hands = fill_hands
+        self.trim_rest = trim_rest
+        self.hand_face = hand_face
+        self.visibility_mask = visibility_mask
+        self.found_flags = found_flags
         # Values per frame after prepare_frames: positions (frame columns,
-        # then hand shapes), then their velocities if velocity
-        n_positions = n_features + (HAND_SHAPE_VALUES if hand_norm else 0)
-        n_prepared = n_positions * (2 if velocity else 1)
+        # then hand shapes, then hand-to-face), then their velocities if velocity
+        n_positions = (n_features + (HAND_SHAPE_VALUES if hand_norm else 0)
+                       + (HAND_FACE_VALUES if hand_face else 0))
+        n_prepared = n_positions * (2 if velocity else 1) + (FOUND_FLAG_VALUES if found_flags else 0)
         self.lstm_sizes = tuple(lstm_sizes)
         self.dense_sizes = tuple(dense_sizes)
         self.lstm_dropout = lstm_dropout
@@ -273,6 +425,8 @@ class SignLSTM(nn.Module):
             index = list(feature_index) + list(range(n_features, n_positions))
             if velocity:
                 index += [i + n_positions for i in index]
+            if found_flags:
+                index += list(range(n_prepared - FOUND_FLAG_VALUES, n_prepared))
             self.register_buffer('feature_index', torch.as_tensor(index, dtype=torch.long))
             n_inputs = len(index)
         l1, l2, l3 = self.lstm_sizes
@@ -290,7 +444,7 @@ class SignLSTM(nn.Module):
         self.head = nn.Sequential(*layers)
 
     def forward(self, x, lengths):
-        x = prepare_frames(x, self.body_norm, self.hand_norm, self.velocity)
+        x, lengths = prepare_frames(x, lengths, **self.preparation())
         x = (x - self.feature_mean) / self.feature_std
         if self.feature_index is not None:
             x = x.index_select(-1, self.feature_index)
@@ -299,6 +453,10 @@ class SignLSTM(nn.Module):
         packed, _ = self.lstm2(self._drop(packed))
         _, (h_n, _) = self.lstm3(self._drop(packed))
         return self.head(h_n[-1])  # hidden state at each video's last real frame
+
+    def preparation(self):
+        """The prepare_frames options this model was built with."""
+        return {name: getattr(self, name) for name in PREPARATION_OPTIONS}
 
     def _drop(self, packed):
         """Dropout on a packed sequence's frames (its .data holds only real frames, no padding)."""
@@ -336,7 +494,12 @@ def load_trained_model(model_path=None):
                      # Models saved before body normalization existed use image positions
                      body_norm=checkpoint.get('body_norm', False),
                      hand_norm=checkpoint.get('hand_norm', False),
-                     velocity=checkpoint.get('velocity', False)).to(DEVICE)
+                     velocity=checkpoint.get('velocity', False),
+                     fill_hands=checkpoint.get('fill_hands', False),
+                     trim_rest=checkpoint.get('trim_rest', False),
+                     hand_face=checkpoint.get('hand_face', False),
+                     visibility_mask=checkpoint.get('visibility_mask', False),
+                     found_flags=checkpoint.get('found_flags', False)).to(DEVICE)
     model.load_state_dict(checkpoint['model_state'])
     model.eval()
     print(f'Loaded {model_path}')

@@ -144,3 +144,36 @@ def test_feature_stats_with_velocity_cover_the_motion(tmp_path):
     assert len(mean) == 2 * 1662
     assert mean[1662] == pytest.approx(0.01 * 19 / 20, abs=1e-6)  # first frame has no motion
     assert mean[1663] == pytest.approx(0.0, abs=1e-6)  # a still value
+
+
+def test_feature_stats_with_trim_rest_count_only_the_frames_the_model_reads(tmp_path):
+    from asl_data.sign_detect import REST_MARGIN
+    from asl_data.utils.mediapipe_utils import RIGHT_HAND_START
+    frames = np.full((30, 1662), 0.5, dtype='float32')
+    frames[:, RIGHT_HAND_START:] = 0
+    frames[10:20, RIGHT_HAND_START:] = 0.6  # signing in frames 10-19 only
+    frames[:, 0] = np.arange(30)  # nose x numbers the frames
+    path = tmp_path / '0.npy'
+    np.save(path, frames)
+    mean, _ = feature_stats([str(path)], trim_rest=True)
+    kept = np.arange(10 - REST_MARGIN, 20 + REST_MARGIN)
+    assert mean[0] == pytest.approx(kept.mean())
+
+
+def test_feature_stats_with_hand_face_cover_the_new_values(tmp_path):
+    from asl_data.sign_detect import HAND_FACE_VALUES
+    path = tmp_path / '0.npy'
+    np.save(path, np.random.default_rng(0).uniform(0.2, 0.8, size=(20, 1662)).astype('float32'))
+    mean, std = feature_stats([str(path)], hand_face=True)
+    assert len(mean) == len(std) == 1662 + HAND_FACE_VALUES
+
+
+def test_feature_stats_with_found_flags_cover_the_flags(tmp_path):
+    from asl_data.utils.mediapipe_utils import RIGHT_HAND_START
+    frames = np.full((20, 1662), 0.5, dtype='float32')
+    frames[:5, RIGHT_HAND_START:] = 0  # right hand found in 15 of 20 frames
+    path = tmp_path / '0.npy'
+    np.save(path, frames)
+    mean, _ = feature_stats([str(path)], found_flags=True)
+    assert len(mean) == 1662 + 2
+    assert mean[-2:] == pytest.approx([1.0, 0.75])

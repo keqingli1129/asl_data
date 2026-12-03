@@ -370,3 +370,178 @@ def test_checkpoint_round_trip_keeps_velocity(tmp_path):
         assert torch.allclose(model(x.to(DEVICE), lengths), loaded(x.to(DEVICE), lengths))
     save_checkpoint(tmp_path / 'old.pt', SignLSTM(N_KEYPOINT_VALUES, 3, **SMALL), {})
     assert not load_trained_model(tmp_path / 'old.pt')[0].velocity
+
+
+# --- Batch A: visibility, hand gaps, rest frames, hand-to-face ---
+
+def batch(frames_list):
+    x, lengths = make_batch(frames_list)
+    return x, lengths
+
+
+def right_hand(frames):
+    return frames[:, RIGHT_HAND_START:RIGHT_HAND_START + 63]
+
+
+def signing_record(rest_before=0, rest_after=0, n_sign=10, seed=0):
+    """body_record frames with the right hand detected only while signing:
+    rest_before and rest_after frames have no hands (hands down)."""
+    frames = body_record(rest_before + n_sign + rest_after, seed)
+    frames[:, RIGHT_HAND_START:] = 0
+    frames[:rest_before, :FACE_START] = frames[rest_before:rest_before + 1, :FACE_START]  # still body
+    rng = np.random.default_rng(seed + 1)
+    right_hand(frames)[rest_before:rest_before + n_sign] = rng.uniform(0.3, 0.7, (n_sign, 63))
+    return frames
+
+
+def test_fill_hand_gaps_draws_a_straight_line_across_a_short_gap():
+    from asl_data.sign_detect import fill_hand_gaps
+    frames = signing_record()
+    right_hand(frames)[3:5] = 0  # lost for 2 frames
+    out = fill_hand_gaps(torch.as_tensor(frames)[None])[0].numpy()
+    before, after = right_hand(frames)[2], right_hand(frames)[5]
+    assert np.allclose(right_hand(out)[3], before + (after - before) / 3, atol=1e-6)
+    assert np.allclose(right_hand(out)[4], before + 2 * (after - before) / 3, atol=1e-6)
+    keep = [i for i in range(10) if i not in (3, 4)]
+    assert np.array_equal(out[keep], frames[keep])
+
+
+def test_fill_hand_gaps_leaves_long_gaps_and_the_ends_alone():
+    from asl_data.sign_detect import MAX_HAND_GAP, fill_hand_gaps
+    frames = signing_record(rest_before=3, n_sign=MAX_HAND_GAP + 6, rest_after=3)
+    right_hand(frames)[5:5 + MAX_HAND_GAP + 1] = 0  # one frame too long
+    x, _ = batch([frames, signing_record(n_sign=4)])  # the second is padded with zeros
+    out = fill_hand_gaps(x).numpy()
+    assert np.array_equal(out[0], frames)  # long gap, start and end not filled
+    assert not right_hand(out[1])[4:].any()  # padding never filled
+
+
+def test_visibility_mask_drops_pose_guesses_but_keeps_a_wrist_whose_hand_was_found():
+    from asl_data.sign_detect import mask_hidden_pose
+    frames = signing_record(rest_after=2)
+    frames[:, 13 * 4 + 3] = 0.2  # left elbow hidden
+    frames[:, 16 * 4 + 3] = 0.2  # right wrist low visibility in every frame
+    frames[:, 14 * 4 + 3] = 0.9  # right elbow clearly visible
+    out = mask_hidden_pose(torch.as_tensor(frames)[None])[0].numpy()
+    assert not out[:, 13 * 4:13 * 4 + 3].any()
+    assert np.array_equal(out[:, 13 * 4 + 3], frames[:, 13 * 4 + 3])  # visibility itself kept
+    assert np.array_equal(out[:, 14 * 4:14 * 4 + 4], frames[:, 14 * 4:14 * 4 + 4])
+    # Right hand found in frames 0-9: its wrist is kept there, dropped in the 2 rest frames
+    assert np.array_equal(out[:10, 16 * 4:16 * 4 + 3], frames[:10, 16 * 4:16 * 4 + 3])
+    assert not out[10:, 16 * 4:16 * 4 + 3].any()
+
+
+def test_trim_rest_keeps_the_signing_frames_and_a_small_margin():
+    from asl_data.sign_detect import REST_MARGIN, cut_rest_frames
+    frames = signing_record(rest_before=8, n_sign=10, rest_after=6)
+    no_hands = body_record(12, seed=3)
+    no_hands[:, RIGHT_HAND_START:] = 0
+    x, lengths = batch([frames, no_hands])
+    out, new_lengths = cut_rest_frames(x, lengths)
+    assert new_lengths.tolist() == [10 + 2 * REST_MARGIN, 12]  # no hands at all: kept whole
+    assert np.array_equal(out[0, :new_lengths[0]].numpy(), frames[8 - REST_MARGIN:18 + REST_MARGIN])
+    assert not out[0, new_lengths[0]:].any()
+    assert np.array_equal(out[1, :12].numpy(), no_hands)
+
+
+def test_hand_face_distances_measure_hand_points_from_nose_and_mouth():
+    from asl_data.sign_detect import HAND_FACE_POINTS, hand_face_offsets
+    frames = signing_record()
+    frames[:, 0:3] = (0.5, 0.3, 0)  # nose
+    frames[:, 9 * 4:9 * 4 + 3] = (0.48, 0.36, 0)  # mouth corners: center (0.5, 0.36)
+    frames[:, 10 * 4:10 * 4 + 3] = (0.52, 0.36, 0)
+    out = hand_face_offsets(torch.as_tensor(frames)[None])[0].numpy()
+    assert out.shape == (10, 2 * len(HAND_FACE_POINTS) * 2 * 2)
+    hand = right_hand(frames).reshape(10, 21, 3)
+    right = out[:, out.shape[1] // 2:].reshape(10, len(HAND_FACE_POINTS), 2, 2)
+    for i, point in enumerate(HAND_FACE_POINTS):
+        assert np.allclose(right[:, i, 0], hand[:, point, :2] - (0.5, 0.3), atol=1e-6)
+        assert np.allclose(right[:, i, 1], hand[:, point, :2] - (0.5, 0.36), atol=1e-6)
+    assert not out[:, :out.shape[1] // 2].any()  # left hand not found
+
+
+def test_trimmed_model_ignores_how_long_the_signer_rests():
+    torch.manual_seed(0)
+    model = SignLSTM(N_KEYPOINT_VALUES, 3, trim_rest=True, **SMALL).to(DEVICE).eval()
+
+    def run(f):
+        x, lengths = make_batch([f])
+        with torch.no_grad():
+            return model(x.to(DEVICE), lengths)
+
+    long = signing_record(rest_before=15, rest_after=12)
+    short = long[11:-9]  # the same signing frames with 4 rest frames before and 3 after
+    assert torch.allclose(run(short), run(long), atol=1e-5)
+
+
+def test_model_with_all_of_batch_a_adds_the_hand_face_inputs_and_runs():
+    from asl_data.sign_detect import HAND_FACE_VALUES, HAND_SHAPE_VALUES
+    columns = feature_indices('hands_pose')
+    model = SignLSTM(N_KEYPOINT_VALUES, 3, feature_index=columns, body_norm=True, hand_norm=True,
+                     velocity=True, fill_hands=True, trim_rest=True, hand_face=True, visibility_mask=True,
+                     **SMALL).to(DEVICE).eval()
+    assert model.lstm1.input_size == 2 * (len(columns) + HAND_SHAPE_VALUES + HAND_FACE_VALUES)
+    x, lengths = make_batch([signing_record(rest_before=5, rest_after=5), signing_record(seed=4)])
+    with torch.no_grad():
+        out = model(x.to(DEVICE), lengths)
+    assert out.shape == (2, 3) and torch.isfinite(out).all()
+
+
+def test_checkpoint_round_trip_keeps_batch_a(tmp_path):
+    flags = {'fill_hands': True, 'trim_rest': True, 'hand_face': True, 'visibility_mask': True}
+    torch.manual_seed(0)
+    model = SignLSTM(N_KEYPOINT_VALUES, 3, **flags, **SMALL).to(DEVICE).eval()
+    save_checkpoint(tmp_path / 'a.pt', model, flags)
+    loaded, _ = load_trained_model(tmp_path / 'a.pt')
+    assert all(getattr(loaded, name) for name in flags)
+    x, lengths = make_batch([signing_record(rest_before=5, rest_after=5)])
+    with torch.no_grad():
+        assert torch.allclose(model(x.to(DEVICE), lengths), loaded(x.to(DEVICE), lengths))
+    save_checkpoint(tmp_path / 'old.pt', SignLSTM(N_KEYPOINT_VALUES, 3, **SMALL), {})
+    old, _ = load_trained_model(tmp_path / 'old.pt')
+    assert not any(getattr(old, name) for name in flags)
+
+
+def test_found_flags_say_which_hands_were_found_in_each_frame():
+    x, lengths = make_batch([signing_record(rest_after=2)])
+    out, _ = __import__('asl_data.sign_detect', fromlist=['prepare_frames']).prepare_frames(
+        x, lengths, found_flags=True)
+    assert out.shape[-1] == N_KEYPOINT_VALUES + 2
+    assert out[0, :10, -2:].tolist() == [[0.0, 1.0]] * 10  # only the right hand, while signing
+    assert out[0, 10:, -2:].tolist() == [[0.0, 0.0]] * 2
+
+
+def test_found_flags_come_last_without_a_velocity_of_their_own():
+    from asl_data.sign_detect import HAND_SHAPE_VALUES, prepare_frames
+    x, lengths = make_batch([signing_record(rest_after=2)])
+    out, _ = prepare_frames(x, lengths, body_norm=True, hand_norm=True, velocity=True, found_flags=True)
+    assert out.shape[-1] == 2 * (N_KEYPOINT_VALUES + HAND_SHAPE_VALUES) + 2
+    columns = feature_indices('hands_pose')
+    model = SignLSTM(N_KEYPOINT_VALUES, 3, feature_index=columns, hand_norm=True, velocity=True,
+                     found_flags=True, **SMALL)
+    assert model.lstm1.input_size == 2 * (len(columns) + HAND_SHAPE_VALUES) + 2
+    assert model.feature_index[-2:].tolist() == [out.shape[-1] - 2, out.shape[-1] - 1]
+
+
+def test_found_flags_tell_a_missing_hand_from_one_at_the_chest_center():
+    """After body_norm a missing hand (0, 0) sits where a hand at the chest
+    center would be; with found_flags the model can tell them apart."""
+    missing = signing_record()
+    right_hand(missing)[:] = 0
+    at_center = signing_record()
+    right_hand(at_center)[:] = np.tile([0.5, 0.5, 0.0], 21)  # every point at the shoulder center
+
+    from asl_data.sign_detect import prepare_frames
+    x, lengths = make_batch([missing, at_center])
+    without, _ = prepare_frames(x, lengths, body_norm=True)
+    with_flags, _ = prepare_frames(x, lengths, body_norm=True, found_flags=True)
+    assert torch.equal(without[0], without[1])  # the model would get the same numbers
+    assert with_flags[0, :, -1].tolist() == [0.0] * 10 and with_flags[1, :, -1].tolist() == [1.0] * 10
+
+
+def test_checkpoint_round_trip_keeps_found_flags(tmp_path):
+    model = SignLSTM(N_KEYPOINT_VALUES, 3, found_flags=True, **SMALL)
+    save_checkpoint(tmp_path / 'f.pt', model, {'found_flags': True})
+    assert load_trained_model(tmp_path / 'f.pt')[0].found_flags
+    save_checkpoint(tmp_path / 'old.pt', SignLSTM(N_KEYPOINT_VALUES, 3, **SMALL), {})
+    assert not load_trained_model(tmp_path / 'old.pt')[0].found_flags
