@@ -87,7 +87,7 @@ def CollectData(max_videos=100, show=False):
 
                 if show:
                     mpfs.draw_styled_landmarks(image, results)
-                    cv2.putText(image, f'Collecting frames for {action} Video Number {sequence} Frame {len(keypoints)}', (15,12),
+                    cv2.putText(image, 'Collecting frames for {} Video Number {} Frame {}'.format(action, sequence, len(keypoints)), (15,12),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1, cv2.LINE_AA)
                     cv2.imshow('Video Feed', image)
                     # Break gracefully
@@ -322,10 +322,12 @@ def hand_face_offsets(x):
     return torch.cat(values, dim=-1)
 
 
-def left_hand_leads(x):
-    """(videos,) bool: whether each video's left hand moves more than its
-    right. A hand's movement is how far its wrist travels between frames
-    where the hand is found. x is (videos, frames, 1662)."""
+def to_dominant_right(x):
+    """Mirror (augment.mirror_frames) each video whose left hand moves more
+    than its right, so the hand doing most of the sign is always the right
+    one and the model learns each sign once, not once per handedness. A
+    hand's movement is how far its wrist travels between frames where the
+    hand is found. x is (videos, frames, 1662); returns a new tensor."""
     travel = []
     for start, _ in POSE_HAND_POINTS:
         wrist = x[..., start:start + XYZ]
@@ -333,15 +335,7 @@ def left_hand_leads(x):
         both = found[:, 1:] & found[:, :-1]
         step = torch.linalg.vector_norm(wrist[:, 1:, :2] - wrist[:, :-1, :2], dim=-1)
         travel.append((step * both).sum(1))
-    return travel[0] > travel[1]
-
-
-def to_dominant_right(x):
-    """Mirror (augment.mirror_frames) each video whose left hand moves more
-    than its right (left_hand_leads), so the hand doing most of the sign is
-    always the right one and the model learns each sign once, not once per
-    handedness. x is (videos, frames, 1662); returns a new tensor."""
-    left_leads = left_hand_leads(x)
+    left_leads = travel[0] > travel[1]
     mirrored = x[..., torch.as_tensor(MIRROR_COLUMNS, device=x.device)]
     columns = torch.as_tensor(X_COLUMNS, device=x.device)
     px, py, pz = mirrored[..., columns], mirrored[..., columns + 1], mirrored[..., columns + 2]

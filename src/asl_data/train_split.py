@@ -78,12 +78,6 @@ Settings (.env):
                  model cannot rely on seeing both hands all the time
                  (default 0). Training only; not saved with the model.
     BLANK_PROB   share of training records BLANK_HANDS blanks (default 0.3).
-    HANDEDNESS   1 (needs SPLIT_DIR) mirrors every video of each left-handed
-                 signer, in all three splits, so the main hand is always the
-                 right. A signer is left-handed when their left hand moves
-                 more in most of their videos (left_handed_signers). Saved
-                 with the model: a left-handed Real_Time user needs their
-                 video mirrored. Usually used with MIRROR=0.
     DOMINANT_HAND  1 mirrors each video whose left hand moves more than its
                  right, so the main hand is always the right (default 0).
     SMOOTH       1 averages each value with the frames before and after it
@@ -130,14 +124,13 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset, Sampler
 from torch.utils.tensorboard import SummaryWriter
 
-from asl_data.augment import BLANK_PROBABILITY, MIRROR_PROBABILITY, mirror_frames
+from asl_data.augment import BLANK_PROBABILITY, MIRROR_PROBABILITY
 from asl_data.augment import augment as augment_record
 from asl_data.sign_detect import (
     DEVICE,
     LSTM_SIZES,
     SignLSTM,
     get_timestamp,
-    left_hand_leads,
     load_actions,
     make_batch,
     prepare_frames,
@@ -257,39 +250,6 @@ def load_split_files(split_dir, rename_log, data_path, actions, gloss_labels=Fal
     return result
 
 
-def split_signer_ids(split_dir):
-    """{split: [signer ("Participant ID") of each video, in CSV order]}, which
-    lines up with load_split_files' records."""
-    ids = {}
-    for split in SPLITS:
-        with open(Path(split_dir) / f'{split}.csv', encoding='utf-8', newline='') as f:
-            ids[split] = [row['Participant ID'] for row in csv.DictReader(f)]
-    return ids
-
-
-# Videos per signer looked at to decide their handedness
-HANDEDNESS_SAMPLE = 100
-
-
-def left_handed_signers(paths, signers, max_per_signer=HANDEDNESS_SAMPLE, seed=0):
-    """Signers whose left hand leads (left_hand_leads) in more than half of
-    up to max_per_signer of their videos. A single video often misleads (in
-    two-handed signs both hands move about as much); a signer's majority
-    does not. Uses keypoints only, never labels."""
-    by_signer = {}
-    for path, signer in zip(paths, signers):
-        by_signer.setdefault(signer, []).append(path)
-    rng = random.Random(seed)
-    left = set()
-    for signer, videos in by_signer.items():
-        sample = videos if len(videos) <= max_per_signer else rng.sample(videos, max_per_signer)
-        votes = sum(bool(left_hand_leads(torch.from_numpy(np.load(p).astype(np.float32))[None])[0])
-                    for p in sample)
-        if votes * 2 > len(sample):
-            left.add(signer)
-    return left
-
-
 def split_signers(split_dir):
     """Number of different signers ("Participant ID") in each split's CSV."""
     counts = {}
@@ -377,13 +337,11 @@ class KeypointDataset(Dataset):
     each load returns a randomly changed copy (see asl_data.augment), mirrored
     with probability mirror_prob, and with signer=True also given another
     signer's proportions and timing, and with blank=True sometimes one hand
-    erased for a while (see augment.augment). mirrored (one bool per record)
-    first mirrors the records of left-handed signers (HANDEDNESS)."""
+    erased for a while (see augment.augment)."""
 
     def __init__(self, paths, labels, augment=False, mirror_prob=MIRROR_PROBABILITY, signer=False,
-                 blank=False, blank_prob=BLANK_PROBABILITY, mirrored=None):
+                 blank=False, blank_prob=BLANK_PROBABILITY):
         self.paths = paths
-        self.mirrored = mirrored
         self.labels = labels
         self.augment = augment
         self.mirror_prob = mirror_prob
@@ -396,8 +354,6 @@ class KeypointDataset(Dataset):
 
     def __getitem__(self, i):
         frames = np.load(self.paths[i])
-        if self.mirrored is not None and self.mirrored[i]:
-            frames = mirror_frames(frames)
         if self.augment:
             # Seed from torch's generator: DataLoader seeds it differently in
             # every worker process, so workers never repeat each other's changes
@@ -414,22 +370,18 @@ def collate(items):
     return x, lengths, torch.tensor(labels)
 
 
-def feature_stats(paths, max_videos=NORM_SAMPLE_VIDEOS, seed=0, mirrored=None, **preparation):
+def feature_stats(paths, max_videos=NORM_SAMPLE_VIDEOS, seed=0, **preparation):
     """Per-feature mean and std over the frames of up to max_videos records,
     accumulated in float64 so it never holds more than one record in memory.
     preparation (prepare_frames' options: body_norm, hand_norm, velocity,
     fill_hands, trim_rest, hand_face, visibility_mask, found_flags,
     dominant_hand, smooth, level_shoulders, finger_angles) takes them after
-    prepare_frames, over the frames the model reads. mirrored (one bool per
-    path) mirrors those records first, as KeypointDataset does."""
-    index = range(len(paths))
-    sample = index if len(paths) <= max_videos else random.Random(seed).sample(index, max_videos)
+    prepare_frames, over the frames the model reads."""
+    sample = paths if len(paths) <= max_videos else random.Random(seed).sample(paths, max_videos)
     total = total_sq = None
     n = 0
-    for i in sample:
-        frames = np.load(paths[i]).astype(np.float32)
-        if mirrored is not None and mirrored[i]:
-            frames = mirror_frames(frames)
+    for p in sample:
+        frames = np.load(p).astype(np.float32)
         if any(preparation.values()):
             x, lengths = prepare_frames(torch.from_numpy(frames)[None], torch.tensor([len(frames)]), **preparation)
             frames = x[0, :int(lengths[0])].numpy()
@@ -606,7 +558,6 @@ def train(epochs=None, workers=None):
     signer_augment = os.getenv('SIGNER_AUGMENT', '0') != '0'
     blank_hands = os.getenv('BLANK_HANDS', '0') != '0'
     blank_prob = float(os.getenv('BLANK_PROB', str(BLANK_PROBABILITY)))
-    handedness = os.getenv('HANDEDNESS', '0') != '0'
     label_smoothing = fraction_from_env('LABEL_SMOOTHING', DEFAULT_LABEL_SMOOTHING)
     weight_decay = fraction_from_env('WEIGHT_DECAY', DEFAULT_WEIGHT_DECAY)
     lstm_dropout = fraction_from_env('LSTM_DROPOUT', DEFAULT_LSTM_DROPOUT)
@@ -635,7 +586,7 @@ def train(epochs=None, workers=None):
     print(f'Batch size: {batch_size}, learning rate: {learning_rate:g}, max epochs: {epochs}, '
           f'early stop after {patience} epochs without improvement, '
           f'data loader workers: {workers}, mixed precision: {"on" if use_amp else "off"}, '
-          f'augmentation: {f"on, mirror {mirror_prob:g}{", signer" if signer_augment else ""}{f", blank hands {blank_prob:g}" if blank_hands else ""}{", handedness by signer" if handedness else ""}" if use_augment else "off"}, label smoothing: {label_smoothing:g}, '
+          f'augmentation: {f"on, mirror {mirror_prob:g}{", signer" if signer_augment else ""}{f", blank hands {blank_prob:g}" if blank_hands else ""}" if use_augment else "off"}, label smoothing: {label_smoothing:g}, '
           f'weight decay: {weight_decay:g}, LSTM dropout: {lstm_dropout:g}, '
           f'body normalization: {"on" if body_norm else "off"}, '
           f'hand shapes: {"on" if hand_norm else "off"}, velocity: {"on" if velocity else "off"}, '
@@ -662,14 +613,6 @@ def train(epochs=None, workers=None):
             print(f'Classes: {len(actions)} glosses from the split CSVs (GLOSS_LABELS)')
         splits = load_split_files(split_dir, rename_log, data_path, actions, gloss_labels=gloss_labels)
         (X_train, y_train), (X_held, y_held), (X_test, y_test) = (splits[s] for s in SPLITS)
-        if handedness:
-            signer_ids = split_signer_ids(split_dir)
-            mirrored = {}
-            for split in SPLITS:
-                left = left_handed_signers(splits[split][0], signer_ids[split])
-                mirrored[split] = [s in left for s in signer_ids[split]]
-                print(f'Handedness: {len(left)} of {len(set(signer_ids[split]))} {split} signers '
-                      f'left-handed, {sum(mirrored[split])} records mirrored')
         held_name = 'val'  # picks the best epoch; the test set is only scored at the end
         print(f'Split: {os.path.abspath(split_dir)} (by signer). {len(X_train)} train, '
               f'{len(X_held)} val, {len(X_test)} test records')
@@ -677,8 +620,6 @@ def train(epochs=None, workers=None):
         X_train, y_train, X_held, y_held = split_records(paths, labels)
         X_test = y_test = None
         held_name = 'test'
-        if handedness:
-            raise SystemExit('HANDEDNESS needs SPLIT_DIR (it reads each video\'s signer from its CSVs).')
         print(f'{len(paths)} records: {len(X_train)} train, {len(X_held)} test (random split)')
 
     n_features = np.load(X_train[0], mmap_mode='r').shape[1]
@@ -698,7 +639,7 @@ def train(epochs=None, workers=None):
     print(f'Model: LSTM {list(model.lstm_sizes)}, Dense {list(model.dense_sizes)}, '
           f'{sum(p.numel() for p in model.parameters()):,} parameters')
     # Standardize inputs using training records only (held-out videos stay unseen)
-    mean, std = feature_stats(X_train, mirrored=mirrored['train'] if handedness else None, **preparation)
+    mean, std = feature_stats(X_train, **preparation)
     model.feature_mean.copy_(torch.from_numpy(mean))
     model.feature_std.copy_(torch.from_numpy(std))
 
@@ -713,11 +654,10 @@ def train(epochs=None, workers=None):
     # Only training records are augmented; held-out records stay as recorded
     train_loader = DataLoader(KeypointDataset(X_train, y_train, augment=use_augment, mirror_prob=mirror_prob,
                                               signer=signer_augment, blank=blank_hands,
-                                              blank_prob=blank_prob,
-                                              mirrored=mirrored['train'] if handedness else None),
+                                              blank_prob=blank_prob),
                               batch_sampler=LengthBucketSampler(train_lengths, batch_size, shuffle=True),
                               **loader_args)
-    held_loader = DataLoader(KeypointDataset(X_held, y_held, mirrored=mirrored['val'] if handedness else None),
+    held_loader = DataLoader(KeypointDataset(X_held, y_held),
                              batch_sampler=LengthBucketSampler(held_lengths, batch_size, shuffle=False),
                              **loader_args)
 
@@ -755,7 +695,7 @@ def train(epochs=None, workers=None):
             torch.save({'model_state': model.state_dict(), 'actions': [str(a) for a in actions],
                         'n_features': n_features, 'lstm_sizes': list(model.lstm_sizes),
                         'dense_sizes': list(model.dense_sizes), 'lstm_dropout': lstm_dropout,
-                        **preparation, 'gloss_labels': gloss_labels, 'handedness': handedness,
+                        **preparation, 'gloss_labels': gloss_labels,
                         'features': features, 'feature_index': feature_index,
                         'split': split_dir or 'random', 'epoch': epoch,
                         f'{held_name}_accuracy': held_accuracy}, model_path)
@@ -770,7 +710,7 @@ def train(epochs=None, workers=None):
         # Score the unseen test signers once, with the saved (best) model
         checkpoint = torch.load(model_path, map_location=DEVICE)
         model.load_state_dict(checkpoint['model_state'])
-        test_loader = DataLoader(KeypointDataset(X_test, y_test, mirrored=mirrored['test'] if handedness else None),
+        test_loader = DataLoader(KeypointDataset(X_test, y_test),
                                  batch_sampler=LengthBucketSampler(record_lengths(X_test), batch_size, shuffle=False),
                                  **loader_args)
         test_loss, test_accuracy = evaluate(model, test_loader, use_amp)

@@ -665,9 +665,3 @@ def test_checkpoint_round_trip_keeps_batch_b(tmp_path):
     save_checkpoint(tmp_path / 'old.pt', SignLSTM(N_KEYPOINT_VALUES, 3, **SMALL), {})
     old, _ = load_trained_model(tmp_path / 'old.pt')
     assert not any(getattr(old, name) for name in flags)
-
-
-def test_left_hand_leads_tells_which_hand_moves_more():
-    from asl_data.sign_detect import left_hand_leads
-    x = torch.from_numpy(np.stack([moving_hand_record('left'), moving_hand_record('right')]))
-    assert left_hand_leads(x).tolist() == [True, False]
