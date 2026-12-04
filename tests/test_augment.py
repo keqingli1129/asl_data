@@ -5,6 +5,7 @@ import torch
 from asl_data.augment import (
     affine_points,
     augment,
+    blank_hand,
     change_proportions,
     change_speed,
     drop_frames,
@@ -275,3 +276,48 @@ def test_signer_augmentation_is_off_by_default():
     a = augment(frames, np.random.default_rng(3))
     b = augment(frames, np.random.default_rng(3), signer=False)
     assert np.array_equal(a, b)
+
+
+def two_hand_record(n=40):
+    frames = np.random.default_rng(0).uniform(0.2, 0.8, (n, N_KEYPOINT_VALUES)).astype('float32')
+    return frames
+
+
+def test_blank_hand_erases_one_hand_for_one_stretch_of_frames():
+    frames = two_hand_record()
+    for seed in range(20):
+        out = blank_hand(frames, np.random.default_rng(seed), 0.25)
+        left, right = out[:, LEFT_HAND_START:RIGHT_HAND_START], out[:, RIGHT_HAND_START:]
+        blank_left, blank_right = ~left.any(1), ~right.any(1)
+        assert blank_left.any() != blank_right.any()  # exactly one hand
+        blanked = np.flatnonzero(blank_left | blank_right)
+        assert len(blanked) == 10 and np.all(np.diff(blanked) == 1)  # one stretch, 25% of 40
+        kept = np.ones(N_KEYPOINT_VALUES, bool)
+        kept[LEFT_HAND_START:] = False
+        assert np.array_equal(out[:, kept], frames[:, kept])  # pose (arm) and face stay
+    assert np.array_equal(blank_hand(frames, np.random.default_rng(0), 0.0), frames)
+
+
+def test_hand_blanking_happens_to_some_records_only_and_is_off_by_default():
+    frames = two_hand_record()
+    blanked = 0
+    for seed in range(100):
+        out = augment(frames, np.random.default_rng(seed), mirror_prob=0.0, blank=True)
+        hands = out[:, LEFT_HAND_START:].reshape(len(out), 2, -1).any(-1)
+        blanked += int(not hands.all())
+        assert np.isfinite(out).all()
+    assert 15 <= blanked <= 45  # BLANK_PROBABILITY 0.3
+    assert np.array_equal(augment(frames, np.random.default_rng(3)),
+                          augment(frames, np.random.default_rng(3), blank=False))
+
+
+def test_blank_prob_sets_how_many_records_lose_a_hand():
+    frames = two_hand_record()
+    counts = {}
+    for prob in (0.0, 0.5, 1.0):
+        blanked = 0
+        for seed in range(100):
+            out = augment(frames, np.random.default_rng(seed), mirror_prob=0.0, blank=True, blank_prob=prob)
+            blanked += int(not out[:, LEFT_HAND_START:].reshape(len(out), 2, -1).any(-1).all())
+        counts[prob] = blanked
+    assert counts[0.0] == 0 and counts[1.0] == 100 and 35 <= counts[0.5] <= 65

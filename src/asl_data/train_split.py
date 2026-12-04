@@ -73,6 +73,11 @@ Settings (.env):
                  inputs (default 0). With BODY_NORM a missing hand's (0, 0)
                  is the middle of the chest, so the model needs telling.
                  Saved with the model.
+    BLANK_HANDS  1 erases one hand for 20-50% of the video in 30% of the
+                 training records, as when MediaPipe loses it, so the
+                 model cannot rely on seeing both hands all the time
+                 (default 0). Training only; not saved with the model.
+    BLANK_PROB   share of training records BLANK_HANDS blanks (default 0.3).
     DOMINANT_HAND  1 mirrors each video whose left hand moves more than its
                  right, so the main hand is always the right (default 0).
     SMOOTH       1 averages each value with the frames before and after it
@@ -119,7 +124,7 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset, Sampler
 from torch.utils.tensorboard import SummaryWriter
 
-from asl_data.augment import MIRROR_PROBABILITY
+from asl_data.augment import BLANK_PROBABILITY, MIRROR_PROBABILITY
 from asl_data.augment import augment as augment_record
 from asl_data.sign_detect import (
     DEVICE,
@@ -331,14 +336,18 @@ class KeypointDataset(Dataset):
     """Loads one (frames, 1662) record from disk per item. With augment=True
     each load returns a randomly changed copy (see asl_data.augment), mirrored
     with probability mirror_prob, and with signer=True also given another
-    signer's proportions and timing (see augment.augment)."""
+    signer's proportions and timing, and with blank=True sometimes one hand
+    erased for a while (see augment.augment)."""
 
-    def __init__(self, paths, labels, augment=False, mirror_prob=MIRROR_PROBABILITY, signer=False):
+    def __init__(self, paths, labels, augment=False, mirror_prob=MIRROR_PROBABILITY, signer=False,
+                 blank=False, blank_prob=BLANK_PROBABILITY):
         self.paths = paths
         self.labels = labels
         self.augment = augment
         self.mirror_prob = mirror_prob
         self.signer = signer
+        self.blank = blank
+        self.blank_prob = blank_prob
 
     def __len__(self):
         return len(self.paths)
@@ -349,7 +358,8 @@ class KeypointDataset(Dataset):
             # Seed from torch's generator: DataLoader seeds it differently in
             # every worker process, so workers never repeat each other's changes
             rng = np.random.default_rng(int(torch.randint(0, 2**62, ())))
-            frames = augment_record(frames, rng, mirror_prob=self.mirror_prob, signer=self.signer)
+            frames = augment_record(frames, rng, mirror_prob=self.mirror_prob, signer=self.signer,
+                                    blank=self.blank, blank_prob=self.blank_prob)
         return frames, self.labels[i]
 
 
@@ -546,6 +556,8 @@ def train(epochs=None, workers=None):
     use_augment = os.getenv('AUGMENT', '1') != '0'
     mirror_prob = MIRROR_PROBABILITY if os.getenv('MIRROR', '1') != '0' else 0.0
     signer_augment = os.getenv('SIGNER_AUGMENT', '0') != '0'
+    blank_hands = os.getenv('BLANK_HANDS', '0') != '0'
+    blank_prob = float(os.getenv('BLANK_PROB', str(BLANK_PROBABILITY)))
     label_smoothing = fraction_from_env('LABEL_SMOOTHING', DEFAULT_LABEL_SMOOTHING)
     weight_decay = fraction_from_env('WEIGHT_DECAY', DEFAULT_WEIGHT_DECAY)
     lstm_dropout = fraction_from_env('LSTM_DROPOUT', DEFAULT_LSTM_DROPOUT)
@@ -574,7 +586,7 @@ def train(epochs=None, workers=None):
     print(f'Batch size: {batch_size}, learning rate: {learning_rate:g}, max epochs: {epochs}, '
           f'early stop after {patience} epochs without improvement, '
           f'data loader workers: {workers}, mixed precision: {"on" if use_amp else "off"}, '
-          f'augmentation: {f"on, mirror {mirror_prob:g}{", signer" if signer_augment else ""}" if use_augment else "off"}, label smoothing: {label_smoothing:g}, '
+          f'augmentation: {f"on, mirror {mirror_prob:g}{", signer" if signer_augment else ""}{f", blank hands {blank_prob:g}" if blank_hands else ""}" if use_augment else "off"}, label smoothing: {label_smoothing:g}, '
           f'weight decay: {weight_decay:g}, LSTM dropout: {lstm_dropout:g}, '
           f'body normalization: {"on" if body_norm else "off"}, '
           f'hand shapes: {"on" if hand_norm else "off"}, velocity: {"on" if velocity else "off"}, '
@@ -641,7 +653,8 @@ def train(epochs=None, workers=None):
     }
     # Only training records are augmented; held-out records stay as recorded
     train_loader = DataLoader(KeypointDataset(X_train, y_train, augment=use_augment, mirror_prob=mirror_prob,
-                                              signer=signer_augment),
+                                              signer=signer_augment, blank=blank_hands,
+                                              blank_prob=blank_prob),
                               batch_sampler=LengthBucketSampler(train_lengths, batch_size, shuffle=True),
                               **loader_args)
     held_loader = DataLoader(KeypointDataset(X_held, y_held),

@@ -186,3 +186,13 @@ def test_feature_stats_with_finger_angles_cover_the_angles(tmp_path):
     mean, _ = feature_stats([str(path)], finger_angles=True)
     assert len(mean) == 1662 + FINGER_ANGLE_VALUES
     assert np.all(np.abs(mean[1662:]) <= 1)  # cosines
+
+
+def test_keypoint_dataset_passes_blank_prob_to_augment(tmp_path, monkeypatch):
+    import asl_data.train_split as ts
+    path = tmp_path / '0.npy'
+    np.save(path, np.zeros((5, 1662), dtype='float32'))
+    seen = {}
+    monkeypatch.setattr(ts, 'augment_record', lambda frames, rng, **kw: seen.update(kw) or frames)
+    ts.KeypointDataset([str(path)], [0], augment=True, blank=True, blank_prob=0.5)[0]
+    assert seen['blank'] is True and seen['blank_prob'] == 0.5

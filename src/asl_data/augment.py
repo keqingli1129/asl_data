@@ -14,6 +14,10 @@ Signer augmentation (augment(signer=True)) imitates the ways people differ
 that the changes above do not: arm and hand proportions, signing faster in
 one part of a sign and slower in another, and a camera that skips frames.
 
+Hand blanking (augment(blank=True)) erases one hand for a stretch of the
+video, as when MediaPipe loses it, so the model cannot rely on seeing
+every frame of both hands.
+
 Works on whole extract_keypoints() frames (1662 values, layout in
 mediapipe_utils). MediaPipe stores x and y as fractions of the image width and
 height (0-1), z on roughly the same scale as x, and all zeros for a point it
@@ -47,6 +51,9 @@ ARM_RANGE = (0.8, 1.2)  # upper arm and forearm each up to 20% shorter or longer
 HAND_SIZE_RANGE = (0.8, 1.2)  # hands up to 20% smaller or larger
 MAX_TIME_WARP = 0.25  # a moment of the sign comes up to 25% of the video earlier or later
 MAX_FRAME_DROP = 0.1  # up to 10% of the frames skipped
+# Hand blanking
+BLANK_PROBABILITY = 0.3  # share of records that lose one hand for a while
+BLANK_SPAN = (0.2, 0.5)  # the hand is gone for 20-50% of the video
 
 IMAGE_CENTER = np.array([0.5, 0.5], dtype=np.float32)
 
@@ -206,6 +213,21 @@ def drop_frames(frames, rng, share):
     return frames[np.sort(rng.choice(n, n - n_drop, replace=False))]
 
 
+def blank_hand(frames, rng, share):
+    """Erase one hand, chosen at random, for one stretch of round(share *
+    frames) frames at a random place in the video, as when MediaPipe loses
+    it. The arm (pose points) and the other hand stay, as they would."""
+    n = len(frames)
+    span = min(round(n * share), n)
+    if span <= 0:
+        return frames
+    out = np.array(frames, dtype=np.float32)  # copies
+    start = rng.integers(0, n - span + 1)
+    hand = (LEFT_HAND_START, RIGHT_HAND_START)[rng.integers(2)]
+    out[start:start + span, hand:hand + HAND_POINTS * XYZ] = 0
+    return out
+
+
 def change_speed(frames, factor):
     """Resample a record to about len(frames) / factor frames: factor > 1 plays
     faster (fewer frames), < 1 slower (frames repeated). Keeps at least one frame."""
@@ -216,14 +238,18 @@ def change_speed(frames, factor):
 
 
 def augment(frames, rng, max_rotation_deg=MAX_ROTATION_DEG, scale_range=SCALE_RANGE,
-            max_shift=MAX_SHIFT, speed_range=SPEED_RANGE, mirror_prob=MIRROR_PROBABILITY, signer=False):
+            max_shift=MAX_SHIFT, speed_range=SPEED_RANGE, mirror_prob=MIRROR_PROBABILITY, signer=False,
+            blank=False, blank_prob=BLANK_PROBABILITY):
     """A randomly changed copy of a (frames, 1662) record: one random rotation,
     scale and shift for the whole video, a random playback speed, and with
     probability mirror_prob the left-handed (mirrored) version.
 
     signer=True also changes the timing within the sign (warp_time), skips
     some frames (drop_frames) and changes the arm and hand proportions
-    (change_proportions), each by a random amount up to the limits above."""
+    (change_proportions), each by a random amount up to the limits above.
+
+    blank=True erases one hand for part of the video (blank_hand) in a
+    share blank_prob of the records."""
     if rng.random() < mirror_prob:
         frames = mirror_frames(frames)
     if signer:
@@ -231,6 +257,8 @@ def augment(frames, rng, max_rotation_deg=MAX_ROTATION_DEG, scale_range=SCALE_RA
         frames = drop_frames(frames, rng, rng.uniform(0, MAX_FRAME_DROP))
         frames = change_proportions(frames, upper_arm=rng.uniform(*ARM_RANGE),
                                     forearm=rng.uniform(*ARM_RANGE), hand_size=rng.uniform(*HAND_SIZE_RANGE))
+    if blank and rng.random() < blank_prob:
+        frames = blank_hand(frames, rng, rng.uniform(*BLANK_SPAN))
     # Change speed first: a faster video has fewer frames left to transform
     frames = change_speed(frames, rng.uniform(*speed_range))
     return transform_frames(
