@@ -22,6 +22,3 @@ Logs/
 
 # Downloaded models
 models/
-
-# Pictures made by the preprocessing lessons
-learn/preprocessing/out/

@@ -39,7 +39,8 @@ for i in (0, 11, 12, 13, 14, 15, 16):
     x, y, z, v = pose(frames)[t, i]
     print(f'  {POSE_NAMES[i]:16s} {x:6.3f} {y:6.3f} {z:7.3f} {v:10.2f}')
 print('  x, y: fractions of the image width and height (0 = left/top edge, 1 = right/bottom)')
-print('  z:    depth, roughly on the scale of x (smaller = closer to the camera)')
+print('  z:    depth in the same unit as x (1 = image width), smaller = closer to the camera;')
+print('        measured from the hips (pose) or the wrist (hand). Only an estimate: pose z can be far off.')
 print('  visibility: how sure MediaPipe is the point is really in view (0-1)')
 print('  The person\'s LEFT shoulder has the LARGER x: the camera faces them (see asl-mirror-demo).')
 
@@ -67,3 +68,22 @@ axes[1].set_ylabel('value (fraction of image)')
 axes[1].set_title('One point over time (gaps = hand not found)')
 axes[1].legend()
 save(fig, '00_the_record')
+
+# 5. Where the body sits in the image: frame 50, top to bottom
+t = 50
+p = pose(frames)[t]
+fig, ax = plt.subplots(figsize=(8, 10))
+draw_frame(ax, frames[t], f'Frame {t}: where the body sits in the image (y grows downward)',
+           mark_hidden=True, bottom=1.6)
+ax.plot(p[[23, 24], 0], p[[23, 24], 1], 's', color='red', ms=8, label='hips (guessed)')
+ax.axhline(0.5, color='gray', ls=':', lw=1)
+ax.text(1.07, 0.49, 'middle  y = 0.5', color='gray', va='bottom')
+ax.text(1.07, 1.01, 'bottom edge  y = 1.0', color='gray', va='top')
+ax.text(1.07, 0.0, 'top edge  y = 0.0', color='gray', va='center')
+for i, name in ((0, 'nose'), (12, 'shoulders'), (14, 'right elbow'), (13, 'left elbow'),
+                (23, 'hips: below the image')):
+    ax.text(1.07, p[i, 1], f'{name}  y = {p[i, 1]:.2f}  (vis {p[i, 3]:.2f})', va='center')
+    ax.plot([p[i, 0], 1.05], [p[i, 1], p[i, 1]], ':', color='tab:blue', lw=0.8)
+ax.set_xlim(-0.05, 1.75)
+ax.legend(loc='lower right')
+save(fig, '00_where_the_body_sits')

@@ -101,7 +101,12 @@ video and saves the result as one `.npy` file: an array of shape
 - **x, y** are fractions of the image width and height: (0, 0) is the
   top-left corner and (1, 1) the bottom-right. y grows *downward*, as in
   any image.
-- **z** is depth, roughly on the scale of x; smaller means closer to the camera.
+- **z** is depth, in the same unit as x (one unit = the image width);
+  smaller (more negative) means closer to the camera. It is measured from
+  a reference point: the midpoint of the hips for pose, the wrist for each
+  hand. It is only an estimate from a flat image: hand z is small and
+  fairly steady, pose z can be far off (the sample's right wrist is at
+  z ≈ −1.8, "almost two image widths in front of the hips").
 - **visibility** (pose only) is how sure MediaPipe is that the point is
   really in view, from 0 to 1.
 - "Left" and "right" are the *person's* sides. The camera faces the
