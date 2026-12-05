@@ -127,6 +127,75 @@ The signer rests before and after the sign, with the hand down out of view.
 2. Hands go missing, sometimes for a few frames in the middle of a sign (lesson 02).
 3. Much of a video is rest, not signing (lesson 03).
 
+### Every keypoint
+
+**Pose: 33 points.** Point *i* fills columns 4·*i* to 4·*i*+3 (x, y, z, visibility).
+The model uses the upper body, points 0–22; the hips and legs (23–32) are almost always
+out of view, so they are guesses.
+
+| # | Pose point | Columns | | # | Pose point | Columns |
+|---|---|---|---|---|---|---|
+| 0 | nose | 0–3 | | 17 | left pinky | 68–71 |
+| 1 | left eye inner | 4–7 | | 18 | right pinky | 72–75 |
+| 2 | left eye | 8–11 | | 19 | left index | 76–79 |
+| 3 | left eye outer | 12–15 | | 20 | right index | 80–83 |
+| 4 | right eye inner | 16–19 | | 21 | left thumb | 84–87 |
+| 5 | right eye | 20–23 | | 22 | right thumb | 88–91 |
+| 6 | right eye outer | 24–27 | | 23 | left hip | 92–95 |
+| 7 | left ear | 28–31 | | 24 | right hip | 96–99 |
+| 8 | right ear | 32–35 | | 25 | left knee | 100–103 |
+| 9 | mouth left | 36–39 | | 26 | right knee | 104–107 |
+| 10 | mouth right | 40–43 | | 27 | left ankle | 108–111 |
+| 11 | left shoulder | 44–47 | | 28 | right ankle | 112–115 |
+| 12 | right shoulder | 48–51 | | 29 | left heel | 116–119 |
+| 13 | left elbow | 52–55 | | 30 | right heel | 120–123 |
+| 14 | right elbow | 56–59 | | 31 | left foot index | 124–127 |
+| 15 | left wrist | 60–63 | | 32 | right foot index | 128–131 |
+| 16 | right wrist | 64–67 | | | | |
+
+**Hands: 21 points each, the same numbers for both hands.** Point *k* fills three
+columns (x, y, z) starting at 1536 + 3·*k* for the left hand and 1599 + 3·*k* for the right.
+Each finger runs from its base knuckle (MCP) through two middle joints (PIP, DIP) to the tip;
+the thumb has CMC, MCP and IP instead.
+
+| # | Hand point | Left columns | Right columns | | # | Hand point | Left columns | Right columns |
+|---|---|---|---|---|---|---|---|---|
+| 0 | wrist | 1536–1538 | 1599–1601 | | 11 | middle DIP | 1569–1571 | 1632–1634 |
+| 1 | thumb base (CMC) | 1539–1541 | 1602–1604 | | 12 | middle tip | 1572–1574 | 1635–1637 |
+| 2 | thumb MCP | 1542–1544 | 1605–1607 | | 13 | ring base (MCP) | 1575–1577 | 1638–1640 |
+| 3 | thumb IP | 1545–1547 | 1608–1610 | | 14 | ring PIP | 1578–1580 | 1641–1643 |
+| 4 | thumb tip | 1548–1550 | 1611–1613 | | 15 | ring DIP | 1581–1583 | 1644–1646 |
+| 5 | index base (MCP) | 1551–1553 | 1614–1616 | | 16 | ring tip | 1584–1586 | 1647–1649 |
+| 6 | index PIP | 1554–1556 | 1617–1619 | | 17 | pinky base (MCP) | 1587–1589 | 1650–1652 |
+| 7 | index DIP | 1557–1559 | 1620–1622 | | 18 | pinky PIP | 1590–1592 | 1653–1655 |
+| 8 | index tip | 1560–1562 | 1623–1625 | | 19 | pinky DIP | 1593–1595 | 1656–1658 |
+| 9 | middle base (MCP) | 1563–1565 | 1626–1628 | | 20 | pinky tip | 1596–1598 | 1659–1661 |
+| 10 | middle PIP | 1566–1568 | 1629–1631 | | | | | |
+
+**Face mesh: 468 points.** Point *j* fills three columns (x, y, z) starting at 132 + 3·*j*.
+The points have numbers but no names; MediaPipe groups some of them into regions. "Left" and
+"right" are the person's sides, as for pose. The current best model uses no face points
+(`FEATURES=hands_pose`); the other feature sets add the regions shown.
+
+| Region | Points | Used by `FEATURES=` | Point numbers |
+|---|---|---|---|
+| Lips | 40 | hands_pose_lips, hands_pose_face, all | 0, 13, 14, 17, 37, 39, 40, 61, 78, 80, 81, 82, 84, 87, 88, 91, 95, 146, 178, 181, 185, 191, 267, 269, 270, 291, 308, 310, 311, 312, 314, 317, 318, 321, 324, 375, 402, 405, 409, 415 |
+| Left eye | 16 | hands_pose_face, all | 249, 263, 362, 373, 374, 380, 381, 382, 384, 385, 386, 387, 388, 390, 398, 466 |
+| Right eye | 16 | hands_pose_face, all | 7, 33, 133, 144, 145, 153, 154, 155, 157, 158, 159, 160, 161, 163, 173, 246 |
+| Left eyebrow | 10 | hands_pose_face, all | 276, 282, 283, 285, 293, 295, 296, 300, 334, 336 |
+| Right eyebrow | 10 | hands_pose_face, all | 46, 52, 53, 55, 63, 65, 66, 70, 105, 107 |
+| Nose | 24 | hands_pose_face, all | 1, 2, 4, 5, 6, 19, 45, 48, 64, 94, 97, 98, 115, 168, 195, 197, 220, 275, 278, 294, 326, 327, 344, 440 |
+| Face outline | 36 | all | 10, 21, 54, 58, 67, 93, 103, 109, 127, 132, 136, 148, 149, 150, 152, 162, 172, 176, 234, 251, 284, 288, 297, 323, 332, 338, 356, 361, 365, 377, 378, 379, 389, 397, 400, 454 |
+| The rest: cheeks, forehead, chin, between regions | 316 | all | every other number from 0 to 467 |
+
+To see where each number sits, run [`keypoint_numbers.py`](keypoint_numbers.py). It draws all 33
+pose, 21 hand and 468 face points with their numbers (`out/keypoint_numbers.png` and
+`out/keypoint_numbers_face.png`).
+
+![Pose and hand keypoint numbers](out/keypoint_numbers.png)
+
+![Face mesh keypoint numbers](out/keypoint_numbers_face.png)
+
 ---
 
 ## 01. Visibility mask
